@@ -1,0 +1,71 @@
+name: A21s V5 pinned original kernel LZ4HC
+on:
+  push:
+    branches: [a21s-ui9-v5]
+    paths: ['.github/workflows/a21s-v5.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: mustvfa/android_kernel_samsung_exynos850
+          ref: 4a2052095396bc96bdc7726be72beff0c2c5c7d1
+          submodules: recursive
+          persist-credentials: false
+          path: src
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache cpio flex libelf-dev libncurses-dev libssl-dev lz4 perl python3 rsync unzip zip zstd
+      - name: Download original Android Clang
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/clang"
+          curl -fL --retry 5 'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz' | tar -xz -C "$RUNNER_TEMP/clang"
+          echo "$RUNNER_TEMP/clang/bin" >> "$GITHUB_PATH"
+      - name: Apply optional LZ4HC encoder patch
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          def replace(path, old, new):
+              p = Path(path)
+              s = p.read_text()
+              assert s.count(old) == 1, (path, old)
+              p.write_text(s.replace(old, new))
+          replace('fs/f2fs/Kconfig', 'config F2FS_FS_ZSTD\n', 'config F2FS_FS_LZ4HC\n\tbool "LZ4 high compression support"\n\tdepends on F2FS_FS_LZ4\n\tselect LZ4HC_COMPRESS\n\tdefault n\n\nconfig F2FS_FS_ZSTD\n')
+          replace('fs/f2fs/compress.c', '\tcc->private = f2fs_kvmalloc(F2FS_I_SB(cc->inode),\n\t\t\t\tLZ4_MEM_COMPRESS, GFP_NOFS);', '#ifdef CONFIG_F2FS_FS_LZ4HC\n\tcc->private = f2fs_kvmalloc(F2FS_I_SB(cc->inode),\n\t\t\t\tLZ4HC_MEM_COMPRESS, GFP_NOFS);\n#else\n\tcc->private = f2fs_kvmalloc(F2FS_I_SB(cc->inode),\n\t\t\t\tLZ4_MEM_COMPRESS, GFP_NOFS);\n#endif')
+          old = '\tlen = LZ4_compress_default(cc->rbuf, cc->cbuf->cdata, cc->rlen,\n\t\t\t\t\t\tcc->clen, cc->private);'
+          replace('fs/f2fs/compress.c', old, '#ifdef CONFIG_F2FS_FS_LZ4HC\n\tlen = LZ4_compress_HC(cc->rbuf, cc->cbuf->cdata, cc->rlen,\n\t\t\t\tcc->clen, LZ4HC_DEFAULT_CLEVEL, cc->private);\n#else\n' + old + '\n#endif')
+          PY
+          git diff --check
+          git diff > "$GITHUB_WORKSPACE/V5-source.patch"
+      - name: Build with original A21s defconfig
+        working-directory: src
+        run: |
+          set -euo pipefail
+          export ARCH=arm64 LLVM=1 LLVM_IAS=1
+          clang --version
+          make ARCH=arm64 O=out CC=clang exynos850-a21snsxx_defconfig
+          scripts/config --file out/.config -e F2FS_FS_LZ4 -e F2FS_FS_LZ4HC
+          make ARCH=arm64 O=out CC=clang olddefconfig
+          grep -Fx CONFIG_F2FS_FS_LZ4HC=y out/.config
+          grep -Fx CONFIG_LZ4HC_COMPRESS=y out/.config
+          make ARCH=arm64 O=out CC=clang -j"$(nproc)"
+          test -s out/arch/arm64/boot/Image
+          mkdir -p "$GITHUB_WORKSPACE/V5"
+          cp out/arch/arm64/boot/Image "$GITHUB_WORKSPACE/V5/"
+          cp out/.config "$GITHUB_WORKSPACE/V5/V5-kernel.config"
+          cp "$GITHUB_WORKSPACE/V5-source.patch" "$GITHUB_WORKSPACE/V5/"
+          cd "$GITHUB_WORKSPACE/V5"
+          sha256sum Image V5-kernel.config V5-source.patch > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: A21s-V5-kernel-UNTESTED
+          path: V5/
+          if-no-files-found: error
