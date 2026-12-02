@@ -222,8 +222,13 @@ static const struct f2fs_compress_ops f2fs_lzo_ops = {
 #ifdef CONFIG_F2FS_FS_LZ4
 static int lz4_init_compress_ctx(struct compress_ctx *cc)
 {
+#ifdef CONFIG_F2FS_FS_LZ4HC
+	cc->private = f2fs_kvmalloc(F2FS_I_SB(cc->inode),
+				LZ4HC_MEM_COMPRESS, GFP_NOFS);
+#else
 	cc->private = f2fs_kvmalloc(F2FS_I_SB(cc->inode),
 				LZ4_MEM_COMPRESS, GFP_NOFS);
+#endif
 	if (!cc->private)
 		return -ENOMEM;
 
@@ -246,8 +251,13 @@ static int lz4_compress_pages(struct compress_ctx *cc)
 {
 	int len;
 
+	#ifdef CONFIG_F2FS_FS_LZ4HC
+	len = LZ4_compress_HC(cc->rbuf, cc->cbuf->cdata, cc->rlen,
+				cc->clen, LZ4HC_DEFAULT_CLEVEL, cc->private);
+#else
 	len = LZ4_compress_default(cc->rbuf, cc->cbuf->cdata, cc->rlen,
 						cc->clen, cc->private);
+#endif
 	if (!len)
 		return -EAGAIN;
 
