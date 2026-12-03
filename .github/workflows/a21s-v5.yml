@@ -1,7 +1,7 @@
-name: A21s V9 pinned original kernel LZ4HC, LZORLE and experimental unfair rwsem and SLAB freelist randomization
+name: A21s V10 pinned original kernel LZ4HC, LZORLE and experimental unfair rwsem and SLAB freelist randomization and hardening
 on:
   push:
-    branches: [a21s-ui9-v9]
+    branches: [a21s-ui9-v10]
     paths: ['.github/workflows/a21s-v5.yml']
   workflow_dispatch:
 permissions:
@@ -92,14 +92,14 @@ jobs:
               if edits:
                   p.write_text(s)
           assert all(counts.values()), counts
-          print('V9 converted private lock call counts:', counts)
+          print('V10 converted private lock call counts:', counts)
           replace('fs/f2fs/f2fs.h', "struct f2fs_mount_info {", "/* Reader-unfair F2FS rwsems, adapted from upstream e4544b63a7ee,\n * c7f91bd41029 and ef510682af3d. Keep VFS and other locks unchanged.\n */\nstruct f2fs_rwsem {\n\tstruct rw_semaphore internal_rwsem;\n#ifdef CONFIG_F2FS_UNFAIR_RWSEM\n\twait_queue_head_t read_waiters;\n#endif\n};\n\n#define init_f2fs_rwsem(sem) \\\ndo { \\\n\tstatic struct lock_class_key __key; \\\n\t__init_f2fs_rwsem((sem), #sem, &__key); \\\n} while (0)\n\nstatic inline void __init_f2fs_rwsem(struct f2fs_rwsem *sem,\n\t\tconst char *name, struct lock_class_key *key)\n{\n\t__init_rwsem(&sem->internal_rwsem, name, key);\n#ifdef CONFIG_F2FS_UNFAIR_RWSEM\n\tinit_waitqueue_head(&sem->read_waiters);\n#endif\n}\n\nstatic inline void f2fs_down_read(struct f2fs_rwsem *sem)\n{\n#ifdef CONFIG_F2FS_UNFAIR_RWSEM\n\twait_event(sem->read_waiters, down_read_trylock(&sem->internal_rwsem));\n#else\n\tdown_read(&sem->internal_rwsem);\n#endif\n}\n\nstatic inline int f2fs_down_read_trylock(struct f2fs_rwsem *sem)\n{\n\treturn down_read_trylock(&sem->internal_rwsem);\n}\n\n#ifdef CONFIG_DEBUG_LOCK_ALLOC\nstatic inline void f2fs_down_read_nested(struct f2fs_rwsem *sem, int subclass)\n{\n\tdown_read_nested(&sem->internal_rwsem, subclass);\n}\n#else\n#define f2fs_down_read_nested(sem, subclass) f2fs_down_read(sem)\n#endif\n\nstatic inline void f2fs_up_read(struct f2fs_rwsem *sem)\n{\n\tup_read(&sem->internal_rwsem);\n}\n\nstatic inline void f2fs_down_write(struct f2fs_rwsem *sem)\n{\n\tdown_write(&sem->internal_rwsem);\n}\n\nstatic inline int f2fs_down_write_trylock(struct f2fs_rwsem *sem)\n{\n\treturn down_write_trylock(&sem->internal_rwsem);\n}\n\nstatic inline void f2fs_up_write(struct f2fs_rwsem *sem)\n{\n\tup_write(&sem->internal_rwsem);\n#ifdef CONFIG_F2FS_UNFAIR_RWSEM\n\twake_up_all(&sem->read_waiters);\n#endif\n}\n\nstatic inline int f2fs_rwsem_is_locked(struct f2fs_rwsem *sem)\n{\n\treturn rwsem_is_locked(&sem->internal_rwsem);\n}\n\nstruct f2fs_mount_info {")
           replace('fs/f2fs/f2fs.h', "#include <linux/uio.h>", "#include <linux/uio.h>\n#include <linux/rwsem.h>\n#include <linux/wait.h>")
           with (root / 'Kconfig').open('a') as f:
               f.write("\nconfig F2FS_UNFAIR_RWSEM\n\tbool \"F2FS unfair rw_semaphore\"\n\tdepends on F2FS_FS && BLK_CGROUP\n\tdefault n\n\thelp\n\t  Use reader-unfair F2FS semaphores for the selected private locks.\n")
           PY
           git diff --check
-          git diff > "$GITHUB_WORKSPACE/V9-source.patch"
+          git diff > "$GITHUB_WORKSPACE/V10-source.patch"
       - name: Build with original A21s defconfig
         working-directory: src
         run: |
@@ -107,7 +107,7 @@ jobs:
           export ARCH=arm64 LLVM=1 LLVM_IAS=1
           clang --version
           make ARCH=arm64 O=out CC=clang exynos850-a21snsxx_defconfig
-          bash scripts/config --file out/.config -e F2FS_FS_LZ4 -e F2FS_FS_LZ4HC -e F2FS_FS_LZO -e F2FS_FS_LZORLE -e F2FS_UNFAIR_RWSEM -e SLAB_FREELIST_RANDOM
+          bash scripts/config --file out/.config -e F2FS_FS_LZ4 -e F2FS_FS_LZ4HC -e F2FS_FS_LZO -e F2FS_FS_LZORLE -e F2FS_UNFAIR_RWSEM -e SLAB_FREELIST_RANDOM -e SLAB_FREELIST_HARDENED
           make ARCH=arm64 O=out CC=clang olddefconfig
           grep -Fx CONFIG_F2FS_FS_LZ4HC=y out/.config
           grep -Fx CONFIG_LZ4HC_COMPRESS=y out/.config
@@ -115,16 +115,17 @@ jobs:
           grep -Fx CONFIG_BLK_CGROUP=y out/.config
           grep -Fx CONFIG_F2FS_UNFAIR_RWSEM=y out/.config
           grep -Fx CONFIG_SLAB_FREELIST_RANDOM=y out/.config
+          grep -Fx CONFIG_SLAB_FREELIST_HARDENED=y out/.config
           make ARCH=arm64 O=out CC=clang -j"$(nproc)"
           test -s out/arch/arm64/boot/Image
-          mkdir -p "$GITHUB_WORKSPACE/V9"
-          cp out/arch/arm64/boot/Image "$GITHUB_WORKSPACE/V9/"
-          cp out/.config "$GITHUB_WORKSPACE/V9/V9-kernel.config"
-          cp "$GITHUB_WORKSPACE/V9-source.patch" "$GITHUB_WORKSPACE/V9/"
-          cd "$GITHUB_WORKSPACE/V9"
-          sha256sum Image V9-kernel.config V9-source.patch > SHA256SUMS
+          mkdir -p "$GITHUB_WORKSPACE/V10"
+          cp out/arch/arm64/boot/Image "$GITHUB_WORKSPACE/V10/"
+          cp out/.config "$GITHUB_WORKSPACE/V10/V10-kernel.config"
+          cp "$GITHUB_WORKSPACE/V10-source.patch" "$GITHUB_WORKSPACE/V10/"
+          cd "$GITHUB_WORKSPACE/V10"
+          sha256sum Image V10-kernel.config V10-source.patch > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: A21s-V9-kernel-UNTESTED
-          path: V9/
+          name: A21s-V10-kernel-UNTESTED
+          path: V10/
           if-no-files-found: error
