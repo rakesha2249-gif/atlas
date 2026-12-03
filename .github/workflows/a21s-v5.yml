@@ -28,7 +28,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/clang"
           curl -fL --retry 5 'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz' | tar -xz -C "$RUNNER_TEMP/clang"
           echo "$RUNNER_TEMP/clang/bin" >> "$GITHUB_PATH"
-      - name: Apply LZ4HC and LZORLE patches
+      - name: Apply LZ4HC, LZORLE and unfair rwsem patches
         working-directory: src
         run: |
           python3 - <<'PY'
@@ -61,36 +61,7 @@ jobs:
           names = {f: 'f2fs_' + f for f in functions}
           names['init_rwsem'] = 'init_f2fs_rwsem'
           call = re.compile(r'\b(' + '|'.join(functions) + r')\s*\(')
-          target = re.compile(r'(?:->|\.)(' + '|'.join(sorted(fields)) + r')(?:\[[^\]]+\])?\s*
-          git diff > "$GITHUB_WORKSPACE/V8-source.patch"
-      - name: Build with original A21s defconfig
-        working-directory: src
-        run: |
-          set -euo pipefail
-          export ARCH=arm64 LLVM=1 LLVM_IAS=1
-          clang --version
-          make ARCH=arm64 O=out CC=clang exynos850-a21snsxx_defconfig
-          bash scripts/config --file out/.config -e F2FS_FS_LZ4 -e F2FS_FS_LZ4HC -e F2FS_FS_LZO -e F2FS_FS_LZORLE -e F2FS_UNFAIR_RWSEM
-          make ARCH=arm64 O=out CC=clang olddefconfig
-          grep -Fx CONFIG_F2FS_FS_LZ4HC=y out/.config
-          grep -Fx CONFIG_LZ4HC_COMPRESS=y out/.config
-          grep -Fx CONFIG_F2FS_FS_LZORLE=y out/.config
-          grep -Fx CONFIG_BLK_CGROUP=y out/.config
-          grep -Fx CONFIG_F2FS_UNFAIR_RWSEM=y out/.config
-          make ARCH=arm64 O=out CC=clang -j"$(nproc)"
-          test -s out/arch/arm64/boot/Image
-          mkdir -p "$GITHUB_WORKSPACE/V8"
-          cp out/arch/arm64/boot/Image "$GITHUB_WORKSPACE/V8/"
-          cp out/.config "$GITHUB_WORKSPACE/V8/V8-kernel.config"
-          cp "$GITHUB_WORKSPACE/V8-source.patch" "$GITHUB_WORKSPACE/V8/"
-          cd "$GITHUB_WORKSPACE/V8"
-          sha256sum Image V8-kernel.config V8-source.patch > SHA256SUMS
-      - uses: actions/upload-artifact@v4
-        with:
-          name: A21s-V8-kernel-UNTESTED
-          path: V8/
-          if-no-files-found: error
-)
+          target = re.compile(r'(?:->|\.)(' + '|'.join(sorted(fields)) + r')(?:\[[^\]]+\])?\s*$')
           counts = dict.fromkeys(fields, 0)
           for p in sorted(root.glob('*')):
               if p.suffix not in ('.c', '.h'):
@@ -136,11 +107,13 @@ jobs:
           export ARCH=arm64 LLVM=1 LLVM_IAS=1
           clang --version
           make ARCH=arm64 O=out CC=clang exynos850-a21snsxx_defconfig
-          bash scripts/config --file out/.config -e F2FS_FS_LZ4 -e F2FS_FS_LZ4HC -e F2FS_FS_LZO -e F2FS_FS_LZORLE
+          bash scripts/config --file out/.config -e F2FS_FS_LZ4 -e F2FS_FS_LZ4HC -e F2FS_FS_LZO -e F2FS_FS_LZORLE -e F2FS_UNFAIR_RWSEM
           make ARCH=arm64 O=out CC=clang olddefconfig
           grep -Fx CONFIG_F2FS_FS_LZ4HC=y out/.config
           grep -Fx CONFIG_LZ4HC_COMPRESS=y out/.config
           grep -Fx CONFIG_F2FS_FS_LZORLE=y out/.config
+          grep -Fx CONFIG_BLK_CGROUP=y out/.config
+          grep -Fx CONFIG_F2FS_UNFAIR_RWSEM=y out/.config
           make ARCH=arm64 O=out CC=clang -j"$(nproc)"
           test -s out/arch/arm64/boot/Image
           mkdir -p "$GITHUB_WORKSPACE/V8"
