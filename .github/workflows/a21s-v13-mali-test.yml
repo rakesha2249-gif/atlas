@@ -139,6 +139,16 @@ jobs:
           replace('drivers/gpu/arm/Kconfig','\tdefault MALI_BIFROST_R32P1 if','\tdefault MALI_BIFROST_R49P1 if SOC_EXYNOS3830_ANDROID_VERSION_V\n\tdefault MALI_BIFROST_R32P1 if')
           replace('drivers/gpu/arm/Kconfig','endchoice\n','config MALI_BIFROST_R49P1\n\tdepends on MALI_DDK_VERSION\n\tbool "Bifrost r49p1 driver (experimental)"\n\nendchoice\n\nif MALI_BIFROST_R49P1\nsource "drivers/gpu/arm/b_r49p1/Kconfig"\nendif\n')
           replace('drivers/gpu/arm/Kbuild','ifeq ($(CONFIG_MALI_DDK_VERSION),y)\n','ifeq ($(CONFIG_MALI_DDK_VERSION),y)\n\tifeq ($(CONFIG_MALI_BIFROST_R49P1),y)\n\t\tobj-y += b_r49p1/\n\tendif\n')
+          # Atlas 4.19 already backports mmap_lock; the upstream version check is misleading.
+          assert 'struct rw_semaphore mmap_lock;' in Path('include/linux/mm_types.h').read_text()
+          replace('drivers/gpu/arm/b_r49p1/mali_kbase_mem_linux.h', '#if KERNEL_VERSION(5, 8, 0) > LINUX_VERSION_CODE\n\treturn &current->mm->mmap_sem;\n#else /* KERNEL_VERSION(5, 8, 0) > LINUX_VERSION_CODE */\n\treturn &current->mm->mmap_lock;\n#endif /* KERNEL_VERSION(5, 8, 0) > LINUX_VERSION_CODE */', '\treturn &current->mm->mmap_lock;')
+          p=Path('drivers/gpu/arm/b_r49p1/mali_kbase_mem.c')
+          s=p.read_text()
+          old='MIN(((size_t)PAGE_SIZE - offset), size)'
+          assert s.count(old)==2
+          p.write_text(s.replace(old,'min_t(size_t, (size_t)PAGE_SIZE - offset, size)'))
+          replace(str(p),'MAX(reg->initial_commit,','max_t(u64, reg->initial_commit,')
+          replace(str(p),'MIN(remaining_size, PAGE_SIZE - offset_within_page)','min_t(unsigned long, remaining_size, PAGE_SIZE - offset_within_page)')
           PY
           git diff --check
           git diff > "$GITHUB_WORKSPACE/V13-report/V13-tracked-changes.patch"
