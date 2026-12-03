@@ -105,6 +105,8 @@ jobs:
           replace("drivers/dma-buf/heaps/system_heap.c", "static const unsigned int orders[] = {8, 4, 0};", "static const unsigned int orders[] = {9, 8, 4, 0};")
           replace("drivers/dma-buf/heaps/system_heap.c", "(1MB, 64K, 4K)", "(2MB, 1MB, 64K, 4K)")
           replace("drivers/dma-buf/heaps/system_heap.c", "struct dmabuf_page_pool *pools[NUM_ORDERS];", "static struct dmabuf_page_pool *pools[NUM_ORDERS];")
+          replace("drivers/dma-buf/heaps/system_heap.c", "size_remaining -= page_size(page);", "size_remaining -= (PAGE_SIZE << compound_order(page));")
+          replace("drivers/dma-buf/heaps/system_heap.c", "sg_set_page(sg, page, page_size(page), 0);", "sg_set_page(sg, page, (PAGE_SIZE << compound_order(page)), 0);")
           PY
           git diff --check
           git diff > "$GITHUB_WORKSPACE/V12-source.patch"
