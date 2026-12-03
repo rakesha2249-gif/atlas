@@ -1,4 +1,4 @@
-name: A21s V13E Mali r49p1 full kernel link test
+name: A21s V13F Mali r49p1 tracepoint link fix
 on:
   push:
     branches: [a21s-ui9-v13e-full-build]
@@ -171,11 +171,39 @@ jobs:
                   if re.search(r'\b(?:MIN|MAX|MIN_T|MAX_T)\s*\(',line):
                       report.append(f'{p}:{n}:{line.strip()}')
           Path('../V13-report/minmax-references.txt').write_text('\n'.join(report)+'\n')
+          # The Atlas tree already provides the same two GPU power tracepoints.
+          # Reuse its event declarations and avoid donor CREATE_TRACE_POINTS.
+          import difflib
+          root=Path('drivers/gpu/arm/b_r49p1')
+          central=Path('include/trace/events/gpu_power.h').read_text()
+          assert 'TP_PROTO(unsigned int state, unsigned int gpu_id)' in central
+          assert 'TP_PROTO(u32 gpu_id, u32 uid, u64 start_time_ns, u64 end_time_ns,' in central
+          provider=Path('drivers/gpu/trace/trace_gpu_power.c').read_text()
+          assert 'EXPORT_TRACEPOINT_SYMBOL(gpu_frequency);' in provider
+          assert 'EXPORT_TRACEPOINT_SYMBOL(gpu_work_period);' in provider
+          trace_diff=[]
+          for event,config in [('frequency','CONFIG_TRACE_POWER_GPU_FREQUENCY'),('work_period','CONFIG_TRACE_POWER_GPU_WORK_PERIOD')]:
+              p=root/f'mali_power_gpu_{event}_trace.c'
+              before=p.read_text()
+              token=f'#ifndef {config}'
+              assert before.count(token)==1, p
+              after=before.replace(token,f'#if !defined({config}) && !defined(CONFIG_TRACE_GPU_POWER)',1)
+              p.write_text(after)
+              trace_diff.extend(difflib.unified_diff(before.splitlines(True),after.splitlines(True),fromfile='a/'+str(p),tofile='b/'+str(p)))
+              p=root/f'mali_power_gpu_{event}_trace.h'
+              before=p.read_text()
+              marker=f'#ifndef _TRACE_POWER_GPU_{event.upper()}_MALI'
+              assert before.count(marker)==1,p
+              prefix,body=before.split(marker,1)
+              after=prefix+'#ifdef CONFIG_TRACE_GPU_POWER\n#include <trace/events/gpu_power.h>\n#else\n'+marker+body+'\n#endif /* CONFIG_TRACE_GPU_POWER */\n'
+              p.write_text(after)
+              trace_diff.extend(difflib.unified_diff(before.splitlines(True),after.splitlines(True),fromfile='a/'+str(p),tofile='b/'+str(p)))
+          Path('../V13-report/V13F-tracepoint-fix.patch').write_text(''.join(trace_diff))
           PY
           git diff --check
           git diff > "$GITHUB_WORKSPACE/V13-report/V13-tracked-changes.patch"
           git status --short > "$GITHUB_WORKSPACE/V13-report/source-status.txt"
-          printf '%s\n' 'Full link test of V13D. Existing A21s platform glue and ION retained. No boot image packaging or device testing. Do not flash raw Image.' > "$GITHUB_WORKSPACE/V13-report/README.txt"
+          printf '%s\n' 'Full link test with V13F shared GPU tracepoints. Existing A21s platform glue and ION retained. No boot image packaging or device testing. Do not flash raw Image.' > "$GITHUB_WORKSPACE/V13-report/README.txt"
       - name: Configure V11 and select r49p1
         working-directory: src
         run: |
@@ -200,29 +228,37 @@ jobs:
           grep -Fx CONFIG_MALI_BIFROST_R49P1=y out/.config
           grep -Fx CONFIG_SOC_EXYNOS3830_ANDROID_VERSION_V=y out/.config
           grep -Fx CONFIG_MALI_MIDGARD=y out/.config
+          grep -Fx CONFIG_TRACE_GPU_POWER=y out/.config
+          grep -Fx CONFIG_MALI_TRACE_POWER_GPU_WORK_PERIOD=y out/.config
           cp out/.config "$GITHUB_WORKSPACE/V13-report/V13-test.config"
           make ARCH=arm64 O=out CC=clang -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/V13-report/compile.log"
           test -s out/vmlinux
           test -s out/arch/arm64/boot/Image
+          llvm-nm --defined-only out/vmlinux > "$GITHUB_WORKSPACE/V13-report/vmlinux-symbols.txt"
+          for symbol in __tracepoint_gpu_frequency __tracepoint_gpu_work_period; do
+            test "$(awk -v sym="$symbol" '$NF == sym {n++} END {print n+0}' "$GITHUB_WORKSPACE/V13-report/vmlinux-symbols.txt")" = 1
+          done
+          grep -E ' __tracepoint_gpu_(frequency|work_period)$' "$GITHUB_WORKSPACE/V13-report/vmlinux-symbols.txt" > "$GITHUB_WORKSPACE/V13-report/gpu-tracepoints.txt"
+          rm "$GITHUB_WORKSPACE/V13-report/vmlinux-symbols.txt"
           llvm-nm out/vmlinux | grep -E ' [Tt] kbase_(device_init|dev_init|mem_init)$' > "$GITHUB_WORKSPACE/V13-report/mali-symbols.txt" || true
-          mkdir -p "$GITHUB_WORKSPACE/V13E"
-          cp out/arch/arm64/boot/Image "$GITHUB_WORKSPACE/V13E/"
-          cp out/.config "$GITHUB_WORKSPACE/V13E/V13E-kernel.config"
-          cp "$GITHUB_WORKSPACE/V13-report/README.txt" "$GITHUB_WORKSPACE/V13E/"
-          cd "$GITHUB_WORKSPACE/V13E"
+          mkdir -p "$GITHUB_WORKSPACE/V13F"
+          cp out/arch/arm64/boot/Image "$GITHUB_WORKSPACE/V13F/"
+          cp out/.config "$GITHUB_WORKSPACE/V13F/V13F-kernel.config"
+          cp "$GITHUB_WORKSPACE/V13-report/README.txt" "$GITHUB_WORKSPACE/V13F/"
+          cd "$GITHUB_WORKSPACE/V13F"
           wc -c Image
-          sha256sum Image V13E-kernel.config > SHA256SUMS
+          sha256sum Image V13F-kernel.config > SHA256SUMS
       - name: Upload linked kernel Image only
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: A21s-V13E-raw-kernel-UNTESTED
-          path: V13E/
+          name: A21s-V13F-raw-kernel-UNTESTED
+          path: V13F/
           if-no-files-found: error
       - name: Upload diagnostic report only
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: A21s-V13E-full-build-report
+          name: A21s-V13F-full-build-report
           path: V13-report/
           if-no-files-found: warn
