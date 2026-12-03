@@ -1,0 +1,175 @@
+name: A21s V13 Mali r49p1 compile-only probe
+on:
+  push:
+    branches: [a21s-ui9-v13-mali-test]
+    paths: ['.github/workflows/a21s-v13-mali-test.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: mustvfa/android_kernel_samsung_exynos850
+          ref: 4a2052095396bc96bdc7726be72beff0c2c5c7d1
+          submodules: recursive
+          persist-credentials: false
+          path: src
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache cpio flex libelf-dev libncurses-dev libssl-dev lz4 perl python3 rsync unzip zip zstd
+      - name: Download original Android Clang
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/clang"
+          curl -fL --retry 5 'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz' | tar -xz -C "$RUNNER_TEMP/clang"
+          echo "$RUNNER_TEMP/clang/bin" >> "$GITHUB_PATH"
+      - name: Apply LZ4HC, LZORLE and unfair rwsem patches
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          def replace(path, old, new):
+              p = Path(path)
+              s = p.read_text()
+              assert s.count(old) == 1, (path, old)
+              p.write_text(s.replace(old, new))
+          replace('fs/f2fs/Kconfig', 'config F2FS_FS_ZSTD\n', 'config F2FS_FS_LZ4HC\n\tbool "LZ4 high compression support"\n\tdepends on F2FS_FS_LZ4\n\tselect LZ4HC_COMPRESS\n\tdefault n\n\nconfig F2FS_FS_ZSTD\n')
+          replace('fs/f2fs/compress.c', '\tcc->private = f2fs_kvmalloc(F2FS_I_SB(cc->inode),\n\t\t\t\tLZ4_MEM_COMPRESS, GFP_NOFS);', '#ifdef CONFIG_F2FS_FS_LZ4HC\n\tcc->private = f2fs_kvmalloc(F2FS_I_SB(cc->inode),\n\t\t\t\tLZ4HC_MEM_COMPRESS, GFP_NOFS);\n#else\n\tcc->private = f2fs_kvmalloc(F2FS_I_SB(cc->inode),\n\t\t\t\tLZ4_MEM_COMPRESS, GFP_NOFS);\n#endif')
+          old = '\tlen = LZ4_compress_default(cc->rbuf, cc->cbuf->cdata, cc->rlen,\n\t\t\t\t\t\tcc->clen, cc->private);'
+          replace('fs/f2fs/compress.c', old, '#ifdef CONFIG_F2FS_FS_LZ4HC\n\tlen = LZ4_compress_HC(cc->rbuf, cc->cbuf->cdata, cc->rlen,\n\t\t\t\tcc->clen, LZ4HC_DEFAULT_CLEVEL, cc->private);\n#else\n' + old + '\n#endif')
+          replace("fs/f2fs/Kconfig", "config F2FS_FS_LZ4\n", "config F2FS_FS_LZORLE\n\tbool \"LZO-RLE compression support\"\n\tdepends on F2FS_FS_LZO\n\tdefault n\n\thelp\n\t  Enable the optional LZO-RLE F2FS compression algorithm.\n\nconfig F2FS_FS_LZ4\n")
+          replace("fs/f2fs/f2fs.h", "\tCOMPRESS_ZSTD,\n\tCOMPRESS_MAX,", "\tCOMPRESS_ZSTD,\n\tCOMPRESS_LZORLE,\n\tCOMPRESS_MAX,")
+          replace("fs/f2fs/compress.c", "static const struct f2fs_compress_ops f2fs_lzo_ops = {", "#ifdef CONFIG_F2FS_FS_LZORLE\nstatic int lzorle_compress_pages(struct compress_ctx *cc)\n{\n\tint ret;\n\n\tret = lzorle1x_1_compress(cc->rbuf, cc->rlen, cc->cbuf->cdata,\n\t\t\t\t\t&cc->clen, cc->private);\n\tif (ret != LZO_E_OK)\n\t\treturn -EIO;\n\treturn 0;\n}\n\nstatic const struct f2fs_compress_ops f2fs_lzorle_ops = {\n\t.init_compress_ctx\t= lzo_init_compress_ctx,\n\t.destroy_compress_ctx\t= lzo_destroy_compress_ctx,\n\t.compress_pages\t\t= lzorle_compress_pages,\n\t.decompress_pages\t= lzo_decompress_pages,\n};\n#endif\n\nstatic const struct f2fs_compress_ops f2fs_lzo_ops = {")
+          replace("fs/f2fs/compress.c", "#ifdef CONFIG_F2FS_FS_ZSTD\n\t&f2fs_zstd_ops,\n#else\n\tNULL,\n#endif\n};", "#ifdef CONFIG_F2FS_FS_ZSTD\n\t&f2fs_zstd_ops,\n#else\n\tNULL,\n#endif\n#ifdef CONFIG_F2FS_FS_LZORLE\n\t&f2fs_lzorle_ops,\n#else\n\tNULL,\n#endif\n};")
+          replace("fs/f2fs/super.c", "\t\t\t\t\t\t\t\tCOMPRESS_ZSTD;\n\t\t\t} else {", "\t\t\t\t\t\t\t\tCOMPRESS_ZSTD;\n#ifdef CONFIG_F2FS_FS_LZORLE\n\t\t\t} else if (!strcmp(name, \"lzo-rle\")) {\n\t\t\t\tF2FS_OPTION(sbi).compress_algorithm =\n\t\t\t\t\t\t\t\tCOMPRESS_LZORLE;\n#endif\n\t\t\t} else {")
+          replace("fs/f2fs/super.c", "\tcase COMPRESS_ZSTD:\n\t\talgtype = \"zstd\";\n\t\tbreak;", "\tcase COMPRESS_ZSTD:\n\t\talgtype = \"zstd\";\n\t\tbreak;\n\tcase COMPRESS_LZORLE:\n\t\talgtype = \"lzo-rle\";\n\t\tbreak;")
+          import re
+          fields = set("i_sem i_gc_rwsem i_xattr_sem nat_tree_lock curseg_lock io_rwsem bio_list_lock sb_lock io_order_lock cp_rwsem node_write node_change quota_sem gc_lock pin_sem".split())
+          root = Path('fs/f2fs')
+          h = root / 'f2fs.h'
+          s = h.read_text()
+          for field in sorted(fields):
+              s, count = re.subn(r'\bstruct rw_semaphore (?=' + re.escape(field) + r'\b)', 'struct f2fs_rwsem ', s)
+              assert count == 1, (field, count)
+          h.write_text(s)
+          functions = "init_rwsem down_read down_read_trylock down_read_nested up_read down_write down_write_trylock up_write rwsem_is_locked".split()
+          names = {f: 'f2fs_' + f for f in functions}
+          names['init_rwsem'] = 'init_f2fs_rwsem'
+          call = re.compile(r'\b(' + '|'.join(functions) + r')\s*\(')
+          target = re.compile(r'(?:->|\.)(' + '|'.join(sorted(fields)) + r')(?:\[[^\]]+\])?\s*$')
+          counts = dict.fromkeys(fields, 0)
+          for p in sorted(root.glob('*')):
+              if p.suffix not in ('.c', '.h'):
+                  continue
+              s = p.read_text()
+              edits = []
+              for m in call.finditer(s):
+                  depth = 0
+                  pos = m.end()
+                  while pos < len(s):
+                      c = s[pos]
+                      if c in '([':
+                          depth += 1
+                      elif c in ')]':
+                          if depth == 0:
+                              break
+                          depth -= 1
+                      elif c == ',' and depth == 0:
+                          break
+                      pos += 1
+                  arg = s[m.end():pos].strip()
+                  t = target.search(arg)
+                  if arg.startswith('&') and t:
+                      counts[t.group(1)] += 1
+                      edits.append((m.start(1), m.end(1), names[m.group(1)]))
+              for a, b, v in reversed(edits):
+                  s = s[:a] + v + s[b:]
+              if edits:
+                  p.write_text(s)
+          assert all(counts.values()), counts
+          print('V11 converted private lock call counts:', counts)
+          replace('fs/f2fs/f2fs.h', "struct f2fs_mount_info {", "/* Reader-unfair F2FS rwsems, adapted from upstream e4544b63a7ee,\n * c7f91bd41029 and ef510682af3d. Keep VFS and other locks unchanged.\n */\nstruct f2fs_rwsem {\n\tstruct rw_semaphore internal_rwsem;\n#ifdef CONFIG_F2FS_UNFAIR_RWSEM\n\twait_queue_head_t read_waiters;\n#endif\n};\n\n#define init_f2fs_rwsem(sem) \\\ndo { \\\n\tstatic struct lock_class_key __key; \\\n\t__init_f2fs_rwsem((sem), #sem, &__key); \\\n} while (0)\n\nstatic inline void __init_f2fs_rwsem(struct f2fs_rwsem *sem,\n\t\tconst char *name, struct lock_class_key *key)\n{\n\t__init_rwsem(&sem->internal_rwsem, name, key);\n#ifdef CONFIG_F2FS_UNFAIR_RWSEM\n\tinit_waitqueue_head(&sem->read_waiters);\n#endif\n}\n\nstatic inline void f2fs_down_read(struct f2fs_rwsem *sem)\n{\n#ifdef CONFIG_F2FS_UNFAIR_RWSEM\n\twait_event(sem->read_waiters, down_read_trylock(&sem->internal_rwsem));\n#else\n\tdown_read(&sem->internal_rwsem);\n#endif\n}\n\nstatic inline int f2fs_down_read_trylock(struct f2fs_rwsem *sem)\n{\n\treturn down_read_trylock(&sem->internal_rwsem);\n}\n\n#ifdef CONFIG_DEBUG_LOCK_ALLOC\nstatic inline void f2fs_down_read_nested(struct f2fs_rwsem *sem, int subclass)\n{\n\tdown_read_nested(&sem->internal_rwsem, subclass);\n}\n#else\n#define f2fs_down_read_nested(sem, subclass) f2fs_down_read(sem)\n#endif\n\nstatic inline void f2fs_up_read(struct f2fs_rwsem *sem)\n{\n\tup_read(&sem->internal_rwsem);\n}\n\nstatic inline void f2fs_down_write(struct f2fs_rwsem *sem)\n{\n\tdown_write(&sem->internal_rwsem);\n}\n\nstatic inline int f2fs_down_write_trylock(struct f2fs_rwsem *sem)\n{\n\treturn down_write_trylock(&sem->internal_rwsem);\n}\n\nstatic inline void f2fs_up_write(struct f2fs_rwsem *sem)\n{\n\tup_write(&sem->internal_rwsem);\n#ifdef CONFIG_F2FS_UNFAIR_RWSEM\n\twake_up_all(&sem->read_waiters);\n#endif\n}\n\nstatic inline int f2fs_rwsem_is_locked(struct f2fs_rwsem *sem)\n{\n\treturn rwsem_is_locked(&sem->internal_rwsem);\n}\n\nstruct f2fs_mount_info {")
+          replace('fs/f2fs/f2fs.h', "#include <linux/uio.h>", "#include <linux/uio.h>\n#include <linux/rwsem.h>\n#include <linux/wait.h>")
+          with (root / 'Kconfig').open('a') as f:
+              f.write("\nconfig F2FS_UNFAIR_RWSEM\n\tbool \"F2FS unfair rw_semaphore\"\n\tdepends on F2FS_FS && BLK_CGROUP\n\tdefault n\n\thelp\n\t  Use reader-unfair F2FS semaphores for the selected private locks.\n")
+          replace("drivers/dma-buf/heaps/Kconfig", "config DMABUF_HEAPS_DEFERRED_FREE\n\ttristate\n", "config DMABUF_HEAPS_DEFERRED_FREE\n\ttristate \"DMA-BUF deferred free helper\"\n\tdepends on DMABUF_HEAPS\n")
+          replace("drivers/dma-buf/heaps/Kconfig", "config DMABUF_HEAPS_PAGE_POOL\n\ttristate\n", "config DMABUF_HEAPS_PAGE_POOL\n\ttristate \"DMA-BUF page pool helper\"\n\tdepends on DMABUF_HEAPS\n")
+          replace("drivers/dma-buf/heaps/page_pool.c", "struct shrinker pool_shrinker = {", "static struct shrinker pool_shrinker = {")
+          replace("drivers/dma-buf/heaps/deferred-free-helper.c", "wait_queue_head_t freelist_waitqueue;\nstruct task_struct *freelist_task;", "static wait_queue_head_t freelist_waitqueue;\nstatic struct task_struct *freelist_task;")
+          PY
+          git diff --check
+          git diff > "$GITHUB_WORKSPACE/V11-source.patch"
+      - name: Checkout donor GPU driver
+        uses: actions/checkout@v4
+        with:
+          repository: rsuntk/android_kernel_samsung_exynos850-5.10
+          ref: df6fec60b1df813b58d7076c41990479d149fc27
+          path: donor
+          persist-credentials: false
+          sparse-checkout: |
+            drivers/gpu/arm/b_r49p1
+            include/uapi/gpu/arm/b_r49p1
+      - name: Import r49p1 and wire up optional Android V GPU choice
+        working-directory: src
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/V13-report"
+          test ! -e drivers/gpu/arm/b_r49p1
+          cp -a ../donor/drivers/gpu/arm/b_r49p1 drivers/gpu/arm/
+          test ! -e include/uapi/gpu/arm/b_r49p1
+          mkdir -p include/uapi/gpu/arm
+          cp -a ../donor/include/uapi/gpu/arm/b_r49p1 include/uapi/gpu/arm/
+          python3 - <<'PY'
+          from pathlib import Path
+          def replace(path, old, new):
+              p=Path(path)
+              s=p.read_text()
+              assert s.count(old)==1,(path,old)
+              p.write_text(s.replace(old,new,1))
+          replace('arch/arm64/Kconfig.platforms','config SOC_EXYNOS3830_ANDROID_VERSION_T\n','config SOC_EXYNOS3830_ANDROID_VERSION_V\n\tbool "Samsung EXYNOS3830 Android version V (experimental)"\n\thelp\n\t  Select the experimental Android V GPU build. This does not establish vendor compatibility.\n\nconfig SOC_EXYNOS3830_ANDROID_VERSION_T\n')
+          replace('drivers/gpu/arm/Kconfig','\tdefault MALI_BIFROST_R32P1 if','\tdefault MALI_BIFROST_R49P1 if SOC_EXYNOS3830_ANDROID_VERSION_V\n\tdefault MALI_BIFROST_R32P1 if')
+          replace('drivers/gpu/arm/Kconfig','endchoice\n','config MALI_BIFROST_R49P1\n\tdepends on MALI_DDK_VERSION\n\tbool "Bifrost r49p1 driver (experimental)"\n\nendchoice\n\nif MALI_BIFROST_R49P1\nsource "drivers/gpu/arm/b_r49p1/Kconfig"\nendif\n')
+          replace('drivers/gpu/arm/Kbuild','ifeq ($(CONFIG_MALI_DDK_VERSION),y)\n','ifeq ($(CONFIG_MALI_DDK_VERSION),y)\n\tifeq ($(CONFIG_MALI_BIFROST_R49P1),y)\n\t\tobj-y += b_r49p1/\n\tendif\n')
+          PY
+          git diff --check
+          git diff > "$GITHUB_WORKSPACE/V13-report/V13-tracked-changes.patch"
+          git status --short > "$GITHUB_WORKSPACE/V13-report/source-status.txt"
+          printf '%s\n' 'Compile-only probe. Existing A21s platform glue and ION retained. Donor driver and UAPI imported, not a completed backport. Never flash this test.' > "$GITHUB_WORKSPACE/V13-report/README.txt"
+      - name: Configure V11 and select r49p1
+        working-directory: src
+        run: |
+          set -euo pipefail
+          export ARCH=arm64 LLVM=1 LLVM_IAS=1
+          clang --version
+          make ARCH=arm64 O=out CC=clang exynos850-a21snsxx_defconfig
+          bash scripts/config --file out/.config -e F2FS_FS_LZ4 -e F2FS_FS_LZ4HC -e F2FS_FS_LZO -e F2FS_FS_LZORLE -e F2FS_UNFAIR_RWSEM -e SLAB_FREELIST_RANDOM -e SLAB_FREELIST_HARDENED -e DMABUF_HEAPS_PAGE_POOL -e DMABUF_HEAPS_DEFERRED_FREE
+          bash scripts/config --file out/.config -d SOC_EXYNOS3830_ANDROID_VERSION_S -d SOC_EXYNOS3830_ANDROID_VERSION_T -e SOC_EXYNOS3830_ANDROID_VERSION_V -d MALI_BIFROST_R19P0 -d MALI_BIFROST_R25P1 -d MALI_BIFROST_R26P0 -d MALI_BIFROST_R32P1 -d MALI_BIFROST_R38P1 -e MALI_BIFROST_R49P1 -e MALI_MIDGARD -d MALI_CSF_SUPPORT
+          make ARCH=arm64 O=out CC=clang olddefconfig
+          grep -Fx CONFIG_F2FS_FS_LZ4HC=y out/.config
+          grep -Fx CONFIG_LZ4HC_COMPRESS=y out/.config
+          grep -Fx CONFIG_F2FS_FS_LZORLE=y out/.config
+          grep -Fx CONFIG_BLK_CGROUP=y out/.config
+          grep -Fx CONFIG_F2FS_UNFAIR_RWSEM=y out/.config
+          grep -Fx CONFIG_SLAB_FREELIST_RANDOM=y out/.config
+          grep -Fx CONFIG_SLAB_FREELIST_HARDENED=y out/.config
+          grep -Fx CONFIG_DMABUF_HEAPS_PAGE_POOL=y out/.config
+          grep -Fx CONFIG_DMABUF_HEAPS_DEFERRED_FREE=y out/.config
+          grep -Fx CONFIG_ION=y out/.config
+          grep -Fx '# CONFIG_DMABUF_HEAPS_SYSTEM is not set' out/.config
+          grep -Fx CONFIG_MALI_BIFROST_R49P1=y out/.config
+          grep -Fx CONFIG_SOC_EXYNOS3830_ANDROID_VERSION_V=y out/.config
+          grep -Fx CONFIG_MALI_MIDGARD=y out/.config
+          cp out/.config "$GITHUB_WORKSPACE/V13-report/V13-test.config"
+          make ARCH=arm64 O=out CC=clang -j"$(nproc)" drivers/gpu/arm/b_r49p1/ 2>&1 | tee "$GITHUB_WORKSPACE/V13-report/compile.log"
+      - name: Upload diagnostic report only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: A21s-V13-Mali-compile-report
+          path: V13-report/
+          if-no-files-found: warn
