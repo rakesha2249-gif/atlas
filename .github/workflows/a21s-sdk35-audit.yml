@@ -1,0 +1,61 @@
+name: A21s SDK35 source compatibility audit
+on:
+  push:
+    branches: [a21s-sdk35-audit]
+    paths: ['.github/workflows/a21s-sdk35-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: rsuntk/android_kernel_samsung_exynos850-5.10
+          ref: df6fec60b1df813b58d7076c41990479d149fc27
+          path: a12s
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: mustvfa/android_kernel_samsung_exynos850
+          ref: 4a2052095396bc96bdc7726be72beff0c2c5c7d1
+          path: a21s
+          persist-credentials: false
+      - name: Find exact SoC version gates and compare corresponding source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir audit
+          python3 - <<'PY'
+          import pathlib, subprocess, re, json, difflib
+          out = pathlib.Path("audit")
+          pat = r"SOC_EXYNOS3830_ANDROID_VERSION_[STUV]"
+          results = {}
+          paths = set()
+          for dev in ("a12s", "a21s"):
+              proc = subprocess.run(["git","-C",dev,"grep","-n","-I","-E",pat],capture_output=True,text=True)
+              if proc.returncode not in (0,1):
+                  raise RuntimeError(proc.stderr)
+              (out / (dev+"-version-references.txt")).write_text(proc.stdout)
+              rows = proc.stdout.splitlines()
+              results[dev] = {"matches":len(rows), "V_matches":sum("SOC_EXYNOS3830_ANDROID_VERSION_V" in r for r in rows)}
+              paths.update(r.split(":",1)[0] for r in rows)
+          with (out/"source-comparison.diff").open("w") as f:
+              for p in sorted(paths):
+                  a = pathlib.Path("a21s") / p
+                  b = pathlib.Path("a12s") / p
+                  x = a.read_text(errors="replace").splitlines(keepends=True) if a.is_file() else []
+                  y = b.read_text(errors="replace").splitlines(keepends=True) if b.is_file() else []
+                  f.writelines(difflib.unified_diff(x,y,fromfile="a21s/"+p,tofile="a12s/"+p))
+          (out/"summary.json").write_text(json.dumps({"results":results,"matched_paths":sorted(paths),"note":"Read-only audit; no kernel built or SDK properties changed."},indent=2))
+          print((out/"summary.json").read_text())
+          PY
+          cd audit
+          sha256sum *.txt *.diff summary.json > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: A21s-SDK35-source-audit
+          path: audit/
+          if-no-files-found: error
