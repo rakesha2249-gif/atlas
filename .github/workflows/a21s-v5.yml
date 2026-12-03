@@ -1,4 +1,4 @@
-name: A21s V5 pinned original kernel LZ4HC
+name: A21s V6 pinned original kernel LZ4HC and LZORLE
 on:
   push:
     branches: [a21s-ui9-v5]
@@ -28,7 +28,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/clang"
           curl -fL --retry 5 'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz' | tar -xz -C "$RUNNER_TEMP/clang"
           echo "$RUNNER_TEMP/clang/bin" >> "$GITHUB_PATH"
-      - name: Apply optional LZ4HC encoder patch
+      - name: Apply LZ4HC and LZORLE patches
         working-directory: src
         run: |
           python3 - <<'PY'
@@ -42,9 +42,15 @@ jobs:
           replace('fs/f2fs/compress.c', '\tcc->private = f2fs_kvmalloc(F2FS_I_SB(cc->inode),\n\t\t\t\tLZ4_MEM_COMPRESS, GFP_NOFS);', '#ifdef CONFIG_F2FS_FS_LZ4HC\n\tcc->private = f2fs_kvmalloc(F2FS_I_SB(cc->inode),\n\t\t\t\tLZ4HC_MEM_COMPRESS, GFP_NOFS);\n#else\n\tcc->private = f2fs_kvmalloc(F2FS_I_SB(cc->inode),\n\t\t\t\tLZ4_MEM_COMPRESS, GFP_NOFS);\n#endif')
           old = '\tlen = LZ4_compress_default(cc->rbuf, cc->cbuf->cdata, cc->rlen,\n\t\t\t\t\t\tcc->clen, cc->private);'
           replace('fs/f2fs/compress.c', old, '#ifdef CONFIG_F2FS_FS_LZ4HC\n\tlen = LZ4_compress_HC(cc->rbuf, cc->cbuf->cdata, cc->rlen,\n\t\t\t\tcc->clen, LZ4HC_DEFAULT_CLEVEL, cc->private);\n#else\n' + old + '\n#endif')
+          replace("fs/f2fs/Kconfig", "config F2FS_FS_LZ4\n", "config F2FS_FS_LZORLE\n\tbool \"LZO-RLE compression support\"\n\tdepends on F2FS_FS_LZO\n\tdefault n\n\thelp\n\t  Enable the optional LZO-RLE F2FS compression algorithm.\n\nconfig F2FS_FS_LZ4\n")
+          replace("fs/f2fs/f2fs.h", "\tCOMPRESS_ZSTD,\n\tCOMPRESS_MAX,", "\tCOMPRESS_ZSTD,\n\tCOMPRESS_LZORLE,\n\tCOMPRESS_MAX,")
+          replace("fs/f2fs/compress.c", "static const struct f2fs_compress_ops f2fs_lzo_ops = {", "#ifdef CONFIG_F2FS_FS_LZORLE\nstatic int lzorle_compress_pages(struct compress_ctx *cc)\n{\n\tint ret;\n\n\tret = lzorle1x_1_compress(cc->rbuf, cc->rlen, cc->cbuf->cdata,\n\t\t\t\t\t&cc->clen, cc->private);\n\tif (ret != LZO_E_OK)\n\t\treturn -EIO;\n\treturn 0;\n}\n\nstatic const struct f2fs_compress_ops f2fs_lzorle_ops = {\n\t.init_compress_ctx\t= lzo_init_compress_ctx,\n\t.destroy_compress_ctx\t= lzo_destroy_compress_ctx,\n\t.compress_pages\t\t= lzorle_compress_pages,\n\t.decompress_pages\t= lzo_decompress_pages,\n};\n#endif\n\nstatic const struct f2fs_compress_ops f2fs_lzo_ops = {")
+          replace("fs/f2fs/compress.c", "#ifdef CONFIG_F2FS_FS_ZSTD\n\t&f2fs_zstd_ops,\n#else\n\tNULL,\n#endif\n};", "#ifdef CONFIG_F2FS_FS_ZSTD\n\t&f2fs_zstd_ops,\n#else\n\tNULL,\n#endif\n#ifdef CONFIG_F2FS_FS_LZORLE\n\t&f2fs_lzorle_ops,\n#else\n\tNULL,\n#endif\n};")
+          replace("fs/f2fs/super.c", "\t\t\t\t\t\t\t\tCOMPRESS_ZSTD;\n\t\t\t} else {", "\t\t\t\t\t\t\t\tCOMPRESS_ZSTD;\n#ifdef CONFIG_F2FS_FS_LZORLE\n\t\t\t} else if (!strcmp(name, \"lzo-rle\")) {\n\t\t\t\tF2FS_OPTION(sbi).compress_algorithm =\n\t\t\t\t\t\t\t\tCOMPRESS_LZORLE;\n#endif\n\t\t\t} else {")
+          replace("fs/f2fs/super.c", "\tcase COMPRESS_ZSTD:\n\t\talgtype = \"zstd\";\n\t\tbreak;", "\tcase COMPRESS_ZSTD:\n\t\talgtype = \"zstd\";\n\t\tbreak;\n\tcase COMPRESS_LZORLE:\n\t\talgtype = \"lzo-rle\";\n\t\tbreak;")
           PY
           git diff --check
-          git diff > "$GITHUB_WORKSPACE/V5-source.patch"
+          git diff > "$GITHUB_WORKSPACE/V6-source.patch"
       - name: Build with original A21s defconfig
         working-directory: src
         run: |
@@ -52,20 +58,21 @@ jobs:
           export ARCH=arm64 LLVM=1 LLVM_IAS=1
           clang --version
           make ARCH=arm64 O=out CC=clang exynos850-a21snsxx_defconfig
-          bash scripts/config --file out/.config -e F2FS_FS_LZ4 -e F2FS_FS_LZ4HC
+          bash scripts/config --file out/.config -e F2FS_FS_LZ4 -e F2FS_FS_LZ4HC -e F2FS_FS_LZO -e F2FS_FS_LZORLE
           make ARCH=arm64 O=out CC=clang olddefconfig
           grep -Fx CONFIG_F2FS_FS_LZ4HC=y out/.config
           grep -Fx CONFIG_LZ4HC_COMPRESS=y out/.config
+          grep -Fx CONFIG_F2FS_FS_LZORLE=y out/.config
           make ARCH=arm64 O=out CC=clang -j"$(nproc)"
           test -s out/arch/arm64/boot/Image
-          mkdir -p "$GITHUB_WORKSPACE/V5"
-          cp out/arch/arm64/boot/Image "$GITHUB_WORKSPACE/V5/"
-          cp out/.config "$GITHUB_WORKSPACE/V5/V5-kernel.config"
-          cp "$GITHUB_WORKSPACE/V5-source.patch" "$GITHUB_WORKSPACE/V5/"
-          cd "$GITHUB_WORKSPACE/V5"
-          sha256sum Image V5-kernel.config V5-source.patch > SHA256SUMS
+          mkdir -p "$GITHUB_WORKSPACE/V6"
+          cp out/arch/arm64/boot/Image "$GITHUB_WORKSPACE/V6/"
+          cp out/.config "$GITHUB_WORKSPACE/V6/V6-kernel.config"
+          cp "$GITHUB_WORKSPACE/V6-source.patch" "$GITHUB_WORKSPACE/V6/"
+          cd "$GITHUB_WORKSPACE/V6"
+          sha256sum Image V6-kernel.config V6-source.patch > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: A21s-V5-kernel-UNTESTED
-          path: V5/
+          name: A21s-V6-kernel-UNTESTED
+          path: V6/
           if-no-files-found: error
