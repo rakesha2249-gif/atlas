@@ -149,6 +149,24 @@ jobs:
           p.write_text(s.replace(old,'min_t(size_t, (size_t)PAGE_SIZE - offset, size)'))
           replace(str(p),'MAX(reg->initial_commit,','max_t(u64, reg->initial_commit,')
           replace(str(p),'MIN(remaining_size, PAGE_SIZE - offset_within_page)','min_t(unsigned long, remaining_size, PAGE_SIZE - offset_within_page)')
+          # Match the donor's uppercase constant-expression helpers, scoped to r49p1 only.
+          compat=Path('include/linux/b_r49p1/atlas_minmax_compat.h')
+          assert not compat.exists()
+          compat.write_text('#ifndef ATLAS_R49P1_MINMAX_COMPAT_H\n#define ATLAS_R49P1_MINMAX_COMPAT_H\n#include <linux/kernel.h>\n#ifndef MIN\n#define MIN(a, b) ((a) < (b) ? (a) : (b))\n#endif\n#ifndef MAX\n#define MAX(a, b) ((a) > (b) ? (a) : (b))\n#endif\n#ifndef MIN_T\n#define MIN_T(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))\n#endif\n#ifndef MAX_T\n#define MAX_T(type, a, b) ((type)(a) > (type)(b) ? (type)(a) : (type)(b))\n#endif\n#endif\n')
+          # Apply to every r49p1 translation unit and its subordinate directories.
+          p=Path('drivers/gpu/arm/b_r49p1/Kbuild')
+          s=p.read_text()
+          assert s.count('subdir-ccflags-y += $(ccflags-y)')==1
+          p.write_text(s.replace('subdir-ccflags-y += $(ccflags-y)','ccflags-y += -include $(srctree)/include/linux/b_r49p1/atlas_minmax_compat.h\nsubdir-ccflags-y += $(ccflags-y)'))
+          import re
+          report=[]
+          for p in sorted(Path('drivers/gpu/arm/b_r49p1').rglob('*')):
+              if p.suffix not in ('.c','.h') or not p.is_file():
+                  continue
+              for n,line in enumerate(p.read_text(errors='replace').splitlines(),1):
+                  if re.search(r'\b(?:MIN|MAX|MIN_T|MAX_T)\s*\(',line):
+                      report.append(f'{p}:{n}:{line.strip()}')
+          Path('../V13-report/minmax-references.txt').write_text('\n'.join(report)+'\n')
           PY
           git diff --check
           git diff > "$GITHUB_WORKSPACE/V13-report/V13-tracked-changes.patch"
@@ -179,7 +197,7 @@ jobs:
           grep -Fx CONFIG_SOC_EXYNOS3830_ANDROID_VERSION_V=y out/.config
           grep -Fx CONFIG_MALI_MIDGARD=y out/.config
           cp out/.config "$GITHUB_WORKSPACE/V13-report/V13-test.config"
-          make ARCH=arm64 O=out CC=clang -j"$(nproc)" drivers/gpu/arm/b_r49p1/ 2>&1 | tee "$GITHUB_WORKSPACE/V13-report/compile.log"
+          make ARCH=arm64 O=out CC=clang -k -j"$(nproc)" drivers/gpu/arm/b_r49p1/ 2>&1 | tee "$GITHUB_WORKSPACE/V13-report/compile.log"
       - name: Upload diagnostic report only
         if: always()
         uses: actions/upload-artifact@v4
