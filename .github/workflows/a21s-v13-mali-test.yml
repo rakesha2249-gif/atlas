@@ -114,6 +114,7 @@ jobs:
           sparse-checkout: |
             drivers/gpu/arm/b_r49p1
             include/uapi/gpu/arm/b_r49p1
+            include/linux/b_r49p1
       - name: Import r49p1 and wire up optional Android V GPU choice
         working-directory: src
         run: |
@@ -124,6 +125,9 @@ jobs:
           test ! -e include/uapi/gpu/arm/b_r49p1
           mkdir -p include/uapi/gpu/arm
           cp -a ../donor/include/uapi/gpu/arm/b_r49p1 include/uapi/gpu/arm/
+          test ! -e include/linux/b_r49p1
+          cp -a ../donor/include/linux/b_r49p1 include/linux/
+          test -s include/linux/b_r49p1/version_compat_defs.h
           python3 - <<'PY'
           from pathlib import Path
           def replace(path, old, new):
