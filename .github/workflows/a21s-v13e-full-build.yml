@@ -204,15 +204,7 @@ jobs:
           make ARCH=arm64 O=out CC=clang -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/V13-report/compile.log"
           test -s out/vmlinux
           test -s out/arch/arm64/boot/Image
-          llvm-nm out/vmlinux | grep -E ' [Tt] kbase_(device_init|dev_init|mem_init)
-      - name: Upload diagnostic report only
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: A21s-V13E-full-build-report
-          path: V13-report/
-          if-no-files-found: warn
- > "$GITHUB_WORKSPACE/V13-report/mali-symbols.txt" || true
+          llvm-nm out/vmlinux | grep -E ' [Tt] kbase_(device_init|dev_init|mem_init)$' > "$GITHUB_WORKSPACE/V13-report/mali-symbols.txt" || true
           mkdir -p "$GITHUB_WORKSPACE/V13E"
           cp out/arch/arm64/boot/Image "$GITHUB_WORKSPACE/V13E/"
           cp out/.config "$GITHUB_WORKSPACE/V13E/V13E-kernel.config"
@@ -231,6 +223,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: A21s-V13-Mali-compile-report
+          name: A21s-V13E-full-build-report
           path: V13-report/
           if-no-files-found: warn
