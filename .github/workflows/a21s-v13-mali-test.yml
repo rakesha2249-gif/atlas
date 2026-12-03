@@ -152,7 +152,11 @@ jobs:
           # Match the donor's uppercase constant-expression helpers, scoped to r49p1 only.
           compat=Path('include/linux/b_r49p1/atlas_minmax_compat.h')
           assert not compat.exists()
-          compat.write_text('#ifndef ATLAS_R49P1_MINMAX_COMPAT_H\n#define ATLAS_R49P1_MINMAX_COMPAT_H\n#include <linux/kernel.h>\n#ifndef MIN\n#define MIN(a, b) ((a) < (b) ? (a) : (b))\n#endif\n#ifndef MAX\n#define MAX(a, b) ((a) > (b) ? (a) : (b))\n#endif\n#ifndef MIN_T\n#define MIN_T(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))\n#endif\n#ifndef MAX_T\n#define MAX_T(type, a, b) ((type)(a) > (type)(b) ? (type)(a) : (type)(b))\n#endif\n#endif\n')
+          # Keep tokens identical to the original Exynos definitions, including parameter names.
+          gpex=Path('drivers/gpu/arm/exynos/include/gpex_utils.h').read_text().splitlines()
+          assert '#define MIN(x, y) ((x) < (y) ? (x) : (y))' in gpex
+          assert '#define MAX(x, y) ((x) < (y) ? (y) : (x))' in gpex
+          compat.write_text('#ifndef ATLAS_R49P1_MINMAX_COMPAT_H\n#define ATLAS_R49P1_MINMAX_COMPAT_H\n#include <linux/kernel.h>\n#ifndef MIN\n#define MIN(x, y) ((x) < (y) ? (x) : (y))\n#endif\n#ifndef MAX\n#define MAX(x, y) ((x) < (y) ? (y) : (x))\n#endif\n#ifndef MIN_T\n#define MIN_T(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))\n#endif\n#ifndef MAX_T\n#define MAX_T(type, a, b) ((type)(a) > (type)(b) ? (type)(a) : (type)(b))\n#endif\n#endif\n')
           # Apply to every r49p1 translation unit and its subordinate directories.
           p=Path('drivers/gpu/arm/b_r49p1/Kbuild')
           s=p.read_text()
