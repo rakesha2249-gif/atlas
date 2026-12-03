@@ -1,7 +1,7 @@
-name: A21s V6 pinned original kernel LZ4HC and LZORLE
+name: A21s V8 pinned original kernel LZ4HC, LZORLE and experimental unfair rwsem
 on:
   push:
-    branches: [a21s-ui9-v5]
+    branches: [a21s-ui9-v8]
     paths: ['.github/workflows/a21s-v5.yml']
   workflow_dispatch:
 permissions:
@@ -48,9 +48,87 @@ jobs:
           replace("fs/f2fs/compress.c", "#ifdef CONFIG_F2FS_FS_ZSTD\n\t&f2fs_zstd_ops,\n#else\n\tNULL,\n#endif\n};", "#ifdef CONFIG_F2FS_FS_ZSTD\n\t&f2fs_zstd_ops,\n#else\n\tNULL,\n#endif\n#ifdef CONFIG_F2FS_FS_LZORLE\n\t&f2fs_lzorle_ops,\n#else\n\tNULL,\n#endif\n};")
           replace("fs/f2fs/super.c", "\t\t\t\t\t\t\t\tCOMPRESS_ZSTD;\n\t\t\t} else {", "\t\t\t\t\t\t\t\tCOMPRESS_ZSTD;\n#ifdef CONFIG_F2FS_FS_LZORLE\n\t\t\t} else if (!strcmp(name, \"lzo-rle\")) {\n\t\t\t\tF2FS_OPTION(sbi).compress_algorithm =\n\t\t\t\t\t\t\t\tCOMPRESS_LZORLE;\n#endif\n\t\t\t} else {")
           replace("fs/f2fs/super.c", "\tcase COMPRESS_ZSTD:\n\t\talgtype = \"zstd\";\n\t\tbreak;", "\tcase COMPRESS_ZSTD:\n\t\talgtype = \"zstd\";\n\t\tbreak;\n\tcase COMPRESS_LZORLE:\n\t\talgtype = \"lzo-rle\";\n\t\tbreak;")
+          import re
+          fields = set("i_sem i_gc_rwsem i_xattr_sem nat_tree_lock curseg_lock io_rwsem bio_list_lock sb_lock io_order_lock cp_rwsem node_write node_change quota_sem gc_lock pin_sem".split())
+          root = Path('fs/f2fs')
+          h = root / 'f2fs.h'
+          s = h.read_text()
+          for field in sorted(fields):
+              s, count = re.subn(r'\bstruct rw_semaphore (?=' + re.escape(field) + r'\b)', 'struct f2fs_rwsem ', s)
+              assert count == 1, (field, count)
+          h.write_text(s)
+          functions = "init_rwsem down_read down_read_trylock down_read_nested up_read down_write down_write_trylock up_write rwsem_is_locked".split()
+          names = {f: 'f2fs_' + f for f in functions}
+          names['init_rwsem'] = 'init_f2fs_rwsem'
+          call = re.compile(r'\b(' + '|'.join(functions) + r')\s*\(')
+          target = re.compile(r'(?:->|\.)(' + '|'.join(sorted(fields)) + r')(?:\[[^\]]+\])?\s*
+          git diff > "$GITHUB_WORKSPACE/V8-source.patch"
+      - name: Build with original A21s defconfig
+        working-directory: src
+        run: |
+          set -euo pipefail
+          export ARCH=arm64 LLVM=1 LLVM_IAS=1
+          clang --version
+          make ARCH=arm64 O=out CC=clang exynos850-a21snsxx_defconfig
+          bash scripts/config --file out/.config -e F2FS_FS_LZ4 -e F2FS_FS_LZ4HC -e F2FS_FS_LZO -e F2FS_FS_LZORLE -e F2FS_UNFAIR_RWSEM
+          make ARCH=arm64 O=out CC=clang olddefconfig
+          grep -Fx CONFIG_F2FS_FS_LZ4HC=y out/.config
+          grep -Fx CONFIG_LZ4HC_COMPRESS=y out/.config
+          grep -Fx CONFIG_F2FS_FS_LZORLE=y out/.config
+          grep -Fx CONFIG_BLK_CGROUP=y out/.config
+          grep -Fx CONFIG_F2FS_UNFAIR_RWSEM=y out/.config
+          make ARCH=arm64 O=out CC=clang -j"$(nproc)"
+          test -s out/arch/arm64/boot/Image
+          mkdir -p "$GITHUB_WORKSPACE/V8"
+          cp out/arch/arm64/boot/Image "$GITHUB_WORKSPACE/V8/"
+          cp out/.config "$GITHUB_WORKSPACE/V8/V8-kernel.config"
+          cp "$GITHUB_WORKSPACE/V8-source.patch" "$GITHUB_WORKSPACE/V8/"
+          cd "$GITHUB_WORKSPACE/V8"
+          sha256sum Image V8-kernel.config V8-source.patch > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: A21s-V8-kernel-UNTESTED
+          path: V8/
+          if-no-files-found: error
+)
+          counts = dict.fromkeys(fields, 0)
+          for p in sorted(root.glob('*')):
+              if p.suffix not in ('.c', '.h'):
+                  continue
+              s = p.read_text()
+              edits = []
+              for m in call.finditer(s):
+                  depth = 0
+                  pos = m.end()
+                  while pos < len(s):
+                      c = s[pos]
+                      if c in '([':
+                          depth += 1
+                      elif c in ')]':
+                          if depth == 0:
+                              break
+                          depth -= 1
+                      elif c == ',' and depth == 0:
+                          break
+                      pos += 1
+                  arg = s[m.end():pos].strip()
+                  t = target.search(arg)
+                  if arg.startswith('&') and t:
+                      counts[t.group(1)] += 1
+                      edits.append((m.start(1), m.end(1), names[m.group(1)]))
+              for a, b, v in reversed(edits):
+                  s = s[:a] + v + s[b:]
+              if edits:
+                  p.write_text(s)
+          assert all(counts.values()), counts
+          print('V8 converted private lock call counts:', counts)
+          replace('fs/f2fs/f2fs.h', "struct f2fs_mount_info {", "/* Reader-unfair F2FS rwsems, adapted from upstream e4544b63a7ee,\n * c7f91bd41029 and ef510682af3d. Keep VFS and other locks unchanged.\n */\nstruct f2fs_rwsem {\n\tstruct rw_semaphore internal_rwsem;\n#ifdef CONFIG_F2FS_UNFAIR_RWSEM\n\twait_queue_head_t read_waiters;\n#endif\n};\n\n#define init_f2fs_rwsem(sem) \\\ndo { \\\n\tstatic struct lock_class_key __key; \\\n\t__init_f2fs_rwsem((sem), #sem, &__key); \\\n} while (0)\n\nstatic inline void __init_f2fs_rwsem(struct f2fs_rwsem *sem,\n\t\tconst char *name, struct lock_class_key *key)\n{\n\t__init_rwsem(&sem->internal_rwsem, name, key);\n#ifdef CONFIG_F2FS_UNFAIR_RWSEM\n\tinit_waitqueue_head(&sem->read_waiters);\n#endif\n}\n\nstatic inline void f2fs_down_read(struct f2fs_rwsem *sem)\n{\n#ifdef CONFIG_F2FS_UNFAIR_RWSEM\n\twait_event(sem->read_waiters, down_read_trylock(&sem->internal_rwsem));\n#else\n\tdown_read(&sem->internal_rwsem);\n#endif\n}\n\nstatic inline int f2fs_down_read_trylock(struct f2fs_rwsem *sem)\n{\n\treturn down_read_trylock(&sem->internal_rwsem);\n}\n\n#ifdef CONFIG_DEBUG_LOCK_ALLOC\nstatic inline void f2fs_down_read_nested(struct f2fs_rwsem *sem, int subclass)\n{\n\tdown_read_nested(&sem->internal_rwsem, subclass);\n}\n#else\n#define f2fs_down_read_nested(sem, subclass) f2fs_down_read(sem)\n#endif\n\nstatic inline void f2fs_up_read(struct f2fs_rwsem *sem)\n{\n\tup_read(&sem->internal_rwsem);\n}\n\nstatic inline void f2fs_down_write(struct f2fs_rwsem *sem)\n{\n\tdown_write(&sem->internal_rwsem);\n}\n\nstatic inline int f2fs_down_write_trylock(struct f2fs_rwsem *sem)\n{\n\treturn down_write_trylock(&sem->internal_rwsem);\n}\n\nstatic inline void f2fs_up_write(struct f2fs_rwsem *sem)\n{\n\tup_write(&sem->internal_rwsem);\n#ifdef CONFIG_F2FS_UNFAIR_RWSEM\n\twake_up_all(&sem->read_waiters);\n#endif\n}\n\nstatic inline int f2fs_rwsem_is_locked(struct f2fs_rwsem *sem)\n{\n\treturn rwsem_is_locked(&sem->internal_rwsem);\n}\n\nstruct f2fs_mount_info {")
+          replace('fs/f2fs/f2fs.h', "#include <linux/uio.h>", "#include <linux/uio.h>\n#include <linux/rwsem.h>\n#include <linux/wait.h>")
+          with (root / 'Kconfig').open('a') as f:
+              f.write("\nconfig F2FS_UNFAIR_RWSEM\n\tbool \"F2FS unfair rw_semaphore\"\n\tdepends on F2FS_FS && BLK_CGROUP\n\tdefault n\n\thelp\n\t  Use reader-unfair F2FS semaphores for the selected private locks.\n")
           PY
           git diff --check
-          git diff > "$GITHUB_WORKSPACE/V6-source.patch"
+          git diff > "$GITHUB_WORKSPACE/V8-source.patch"
       - name: Build with original A21s defconfig
         working-directory: src
         run: |
@@ -65,14 +143,14 @@ jobs:
           grep -Fx CONFIG_F2FS_FS_LZORLE=y out/.config
           make ARCH=arm64 O=out CC=clang -j"$(nproc)"
           test -s out/arch/arm64/boot/Image
-          mkdir -p "$GITHUB_WORKSPACE/V6"
-          cp out/arch/arm64/boot/Image "$GITHUB_WORKSPACE/V6/"
-          cp out/.config "$GITHUB_WORKSPACE/V6/V6-kernel.config"
-          cp "$GITHUB_WORKSPACE/V6-source.patch" "$GITHUB_WORKSPACE/V6/"
-          cd "$GITHUB_WORKSPACE/V6"
-          sha256sum Image V6-kernel.config V6-source.patch > SHA256SUMS
+          mkdir -p "$GITHUB_WORKSPACE/V8"
+          cp out/arch/arm64/boot/Image "$GITHUB_WORKSPACE/V8/"
+          cp out/.config "$GITHUB_WORKSPACE/V8/V8-kernel.config"
+          cp "$GITHUB_WORKSPACE/V8-source.patch" "$GITHUB_WORKSPACE/V8/"
+          cd "$GITHUB_WORKSPACE/V8"
+          sha256sum Image V8-kernel.config V8-source.patch > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: A21s-V6-kernel-UNTESTED
-          path: V6/
+          name: A21s-V8-kernel-UNTESTED
+          path: V8/
           if-no-files-found: error
