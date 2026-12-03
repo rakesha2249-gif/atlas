@@ -52,7 +52,7 @@ jobs:
           export ARCH=arm64 LLVM=1 LLVM_IAS=1
           clang --version
           make ARCH=arm64 O=out CC=clang exynos850-a21snsxx_defconfig
-          scripts/config --file out/.config -e F2FS_FS_LZ4 -e F2FS_FS_LZ4HC
+          bash scripts/config --file out/.config -e F2FS_FS_LZ4 -e F2FS_FS_LZ4HC
           make ARCH=arm64 O=out CC=clang olddefconfig
           grep -Fx CONFIG_F2FS_FS_LZ4HC=y out/.config
           grep -Fx CONFIG_LZ4HC_COMPRESS=y out/.config
