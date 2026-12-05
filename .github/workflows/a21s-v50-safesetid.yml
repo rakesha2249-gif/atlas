@@ -226,6 +226,11 @@ jobs:
           assert 'ns_capable_setid' in Path('kernel/capability.c').read_text()
           for filename in ('Kconfig','Makefile','lsm.c','lsm.h','securityfs.c'):
               shutil.copyfile(donor/filename, Path('security/safesetid')/filename)
+          # Linux 4.19 force_sig takes an explicit target task.
+          p = Path('security/safesetid/lsm.c')
+          s = p.read_text()
+          assert s.count('force_sig(SIGKILL);') == 2
+          p.write_text(s.replace('force_sig(SIGKILL);', 'force_sig(SIGKILL, current);'))
           # Add the missing hook, dispatcher and !CONFIG_SECURITY stub.
           edit('include/linux/lsm_hook_defs.h',
                'LSM_HOOK(int, 0, task_setpgid, struct task_struct *p, pid_t pgid)',
