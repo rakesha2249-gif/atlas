@@ -236,10 +236,12 @@ jobs:
           bash scripts/config --file out/.config -d SOC_EXYNOS3830_ANDROID_VERSION_S -d SOC_EXYNOS3830_ANDROID_VERSION_T -e SOC_EXYNOS3830_ANDROID_VERSION_V -d MALI_BIFROST_R19P0 -d MALI_BIFROST_R25P1 -d MALI_BIFROST_R26P0 -d MALI_BIFROST_R32P1 -d MALI_BIFROST_R38P1 -e MALI_BIFROST_R49P1 -e MALI_MIDGARD -d MALI_CSF_SUPPORT
           bash scripts/config --file out/.config -d INIT_STACK_NONE -d INIT_STACK_ALL_PATTERN -e INIT_STACK_ALL_ZERO
           printf '%s\n' '-Rakesh' > localversion-rakesh
+          export LOCALVERSION=''
+          bash scripts/config --file out/.config -d LOCALVERSION_AUTO
           make ARCH=arm64 O=out CC=clang olddefconfig 2>&1 | tee "$GITHUB_WORKSPACE/V13-report/configure.log"
           cp out/.config "$GITHUB_WORKSPACE/V13-report/V13-test.config"
           release=$(make -s ARCH=arm64 O=out CC=clang kernelrelease)
-          case "$release" in *-Rakesh*) ;; *) echo "Rakesh kernel name missing: $release"; exit 1;; esac
+          test "$release" = "4.19.325-Rakesh" || { echo "Unexpected kernel release: $release"; exit 1; }
           printf '%s\n' "$release" > "$GITHUB_WORKSPACE/V13-report/kernel-release.txt"
           grep -Fx CONFIG_INIT_STACK_ALL_ZERO=y out/.config
           grep -Fx CONFIG_CC_HAS_AUTO_VAR_INIT_ZERO=y out/.config
