@@ -1,4 +1,4 @@
-name: A21s V12 BakaSU Starlight revision
+name: A21s V12 BakaSU — Rakesh Edition
 on:
   push:
     branches: [a21s-ui9-v12-bakasu]
@@ -220,12 +220,18 @@ jobs:
         run: |
           set -euo pipefail
           export ARCH=arm64 LLVM=1 LLVM_IAS=1
+          export KBUILD_BUILD_USER=Rakesh
           clang --version
           make ARCH=arm64 O=out CC=clang exynos850-a21snsxx_defconfig
           bash scripts/config --file out/.config -e F2FS_FS_LZ4 -e F2FS_FS_LZ4HC -e F2FS_FS_LZO -e F2FS_FS_LZORLE -e F2FS_UNFAIR_RWSEM -e SLAB_FREELIST_RANDOM -e SLAB_FREELIST_HARDENED -e DMABUF_HEAPS_PAGE_POOL -e DMABUF_HEAPS_DEFERRED_FREE
           bash scripts/config --file out/.config -d SOC_EXYNOS3830_ANDROID_VERSION_S -d SOC_EXYNOS3830_ANDROID_VERSION_T -e SOC_EXYNOS3830_ANDROID_VERSION_V -d MALI_BIFROST_R19P0 -d MALI_BIFROST_R25P1 -d MALI_BIFROST_R26P0 -d MALI_BIFROST_R32P1 -d MALI_BIFROST_R38P1 -e MALI_BIFROST_R49P1 -e MALI_MIDGARD -d MALI_CSF_SUPPORT
           bash scripts/config --file out/.config -d INIT_STACK_NONE -d INIT_STACK_ALL_PATTERN -e INIT_STACK_ALL_ZERO
+          localver=$(sed -n 's/^CONFIG_LOCALVERSION="\(.*\)"$/\1/p' out/.config)
+          bash scripts/config --file out/.config --set-str LOCALVERSION "${localver}-Rakesh"
           make ARCH=arm64 O=out CC=clang olddefconfig
+          release=$(make -s ARCH=arm64 O=out CC=clang kernelrelease)
+          case "$release" in *-Rakesh*) ;; *) echo "Rakesh kernel name missing: $release"; exit 1;; esac
+          printf '%s\n' "$release" > "$GITHUB_WORKSPACE/V13-report/kernel-release.txt"
           grep -Fx CONFIG_INIT_STACK_ALL_ZERO=y out/.config
           grep -Fx CONFIG_CC_HAS_AUTO_VAR_INIT_ZERO=y out/.config
           grep -Fx '# CONFIG_SHADOW_CALL_STACK is not set' out/.config
