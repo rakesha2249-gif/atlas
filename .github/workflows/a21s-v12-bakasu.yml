@@ -238,9 +238,14 @@ jobs:
           printf '%s\n' '-Rakesh' > localversion-rakesh
           export LOCALVERSION=''
           bash scripts/config --file out/.config -d LOCALVERSION_AUTO
+          # The source script honors .scmversion before querying Git.
+          # Preserve source provenance in the report, not the public release suffix.
+          git rev-parse HEAD > "$GITHUB_WORKSPACE/V13-report/kernel-source-revision.txt"
+          : > .scmversion
+          test -f .scmversion && test ! -s .scmversion
           make ARCH=arm64 O=out CC=clang olddefconfig 2>&1 | tee "$GITHUB_WORKSPACE/V13-report/configure.log"
           cp out/.config "$GITHUB_WORKSPACE/V13-report/V13-test.config"
-          release=$(make -s ARCH=arm64 O=out CC=clang kernelrelease)
+          release=$(make -s ARCH=arm64 O=out CC=clang LOCALVERSION= kernelrelease)
           test "$release" = "4.19.325-Rakesh" || { echo "Unexpected kernel release: $release"; exit 1; }
           printf '%s\n' "$release" > "$GITHUB_WORKSPACE/V13-report/kernel-release.txt"
           grep -Fx CONFIG_INIT_STACK_ALL_ZERO=y out/.config
@@ -263,9 +268,11 @@ jobs:
           grep -Fx CONFIG_TRACE_GPU_POWER=y out/.config
           grep -Fx CONFIG_MALI_TRACE_POWER_GPU_WORK_PERIOD=y out/.config
           cp out/.config "$GITHUB_WORKSPACE/V13-report/V13-test.config"
-          make ARCH=arm64 O=out CC=clang -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/V13-report/compile.log"
+          make ARCH=arm64 O=out CC=clang LOCALVERSION= -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/V13-report/compile.log"
           test -s out/vmlinux
           test -s out/arch/arm64/boot/Image
+          grep -Fx '4.19.325-Rakesh' out/include/config/kernel.release
+          grep -F '#define UTS_RELEASE "4.19.325-Rakesh"' out/include/generated/utsrelease.h
           llvm-nm --defined-only out/vmlinux > "$GITHUB_WORKSPACE/V13-report/vmlinux-symbols.txt"
           for symbol in __tracepoint_gpu_frequency __tracepoint_gpu_work_period; do
             test "$(awk -v sym="$symbol" '$NF == sym {n++} END {print n+0}' "$GITHUB_WORKSPACE/V13-report/vmlinux-symbols.txt")" = 1
