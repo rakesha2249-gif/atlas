@@ -23,8 +23,13 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git -C KernelSU rev-parse HEAD)" = 2489b38582a08fee7b586d05185da5e5d12c6a5c
-          git -C KernelSU fetch --depth=1 origin 4ca505a878d9a3d9584417ef6b7fa443f2e516d5
-          git -C KernelSU checkout --detach FETCH_HEAD
+          # Do not recursively fetch shallow nested repositories during the pin.
+          # Fetch the pinned commit without changing existing shallow boundaries.
+          target=4ca505a878d9a3d9584417ef6b7fa443f2e516d5
+          if ! git -C KernelSU cat-file -e "$target^{commit}" 2>/dev/null; then
+            git -C KernelSU -c fetch.recurseSubmodules=false fetch --no-recurse-submodules origin "$target"
+          fi
+          git -C KernelSU -c submodule.recurse=false checkout --detach "$target"
           test "$(git -C KernelSU rev-parse HEAD)" = 4ca505a878d9a3d9584417ef6b7fa443f2e516d5
           git -C KernelSU submodule update --init --recursive
           mkdir -p "$GITHUB_WORKSPACE/V13-report"
