@@ -229,6 +229,23 @@ jobs:
           git diff > "$GITHUB_WORKSPACE/V13-report/V13-tracked-changes.patch"
           git status --short > "$GITHUB_WORKSPACE/V13-report/source-status.txt"
           printf '%s\n' 'V27: successful V12 BakaSU baseline, enable DMA-BUF system and system-uncached heaps; retain Exynos ION and Mali r49p1. Samsung camera/protected heaps are not implemented. Kernel 4.19 remains outside official FCM7 kernel requirements. SDK35 vendor boot and device ABI untested. Raw Image is not flash-ready.' > "$GITHUB_WORKSPACE/V13-report/README.txt"
+      - name: Backport system heap page sizing to Linux 4.19
+        working-directory: src
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("drivers/dma-buf/heaps/system_heap.c")
+          s = p.read_text()
+          old = "page_size(page)"
+          assert s.count(old) == 2, "Unexpected system_heap.c revision"
+          assert "size_remaining -= page_size(page);" in s
+          assert "sg_set_page(sg, page, page_size(page), 0);" in s
+          assert "compound_order(page)" in s
+          p.write_text(s.replace(old, "(PAGE_SIZE << compound_order(page))"))
+          PY
+          git diff --check -- drivers/dma-buf/heaps/system_heap.c
+          git diff -- drivers/dma-buf/heaps/system_heap.c > "$GITHUB_WORKSPACE/V13-report/V27-page-size-backport.patch"
       - name: Configure V27 with r49p1 and system DMA heap
         working-directory: src
         run: |
