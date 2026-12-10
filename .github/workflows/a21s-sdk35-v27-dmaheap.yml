@@ -228,7 +228,7 @@ jobs:
           git diff --check
           git diff > "$GITHUB_WORKSPACE/V13-report/V13-tracked-changes.patch"
           git status --short > "$GITHUB_WORKSPACE/V13-report/source-status.txt"
-          printf '%s\n' 'V29: experimental ION-backed DMA heap frontend for system and system-uncached. Addresses V28 panic at ion_exynos.c:98 by preserving ION exporter, not by disabling validation. Camera/protected heaps and SDK35 boot remain untested. Raw Image is not flash-ready.' > "$GITHUB_WORKSPACE/V13-report/README.txt"
+          printf '%s\n' 'V29: experimental ION-backed system and system-uncached DMA heap frontend. Preserves ION exporter validation; no camera/protected heap emulation. SDK35 boot untested. Raw Image is not flash-ready.' > "$GITHUB_WORKSPACE/V13-report/README.txt"
       - name: V29 preserve Exynos ION exporter for system DMA heaps
         working-directory: src
         run: |
@@ -360,37 +360,7 @@ jobs:
           test -s out/arch/arm64/boot/Image
           test -s out/drivers/dma-buf/heaps/system_heap.o
           llvm-nm out/drivers/dma-buf/heaps/system_heap.o > "$GITHUB_WORKSPACE/V13-report/system-heap-symbols.txt"
-          grep -Eq ' U ion_alloc_dmabuf          grep -Fx '4.19.325-Rakesh' out/include/config/kernel.release
-          grep -F '#define UTS_RELEASE "4.19.325-Rakesh"' out/include/generated/utsrelease.h
-          llvm-nm --defined-only out/vmlinux > "$GITHUB_WORKSPACE/V13-report/vmlinux-symbols.txt"
-          for symbol in __tracepoint_gpu_frequency __tracepoint_gpu_work_period; do
-            test "$(awk -v sym="$symbol" '$NF == sym {n++} END {print n+0}' "$GITHUB_WORKSPACE/V13-report/vmlinux-symbols.txt")" = 1
-          done
-          grep -E ' __tracepoint_gpu_(frequency|work_period)$' "$GITHUB_WORKSPACE/V13-report/vmlinux-symbols.txt" > "$GITHUB_WORKSPACE/V13-report/gpu-tracepoints.txt"
-          rm "$GITHUB_WORKSPACE/V13-report/vmlinux-symbols.txt"
-          llvm-nm out/vmlinux | grep -E ' [Tt] kbase_(device_init|dev_init|mem_init)$' > "$GITHUB_WORKSPACE/V13-report/mali-symbols.txt" || true
-          mkdir -p "$GITHUB_WORKSPACE/V13F"
-          cp out/arch/arm64/boot/Image "$GITHUB_WORKSPACE/V13F/"
-          cp out/.config "$GITHUB_WORKSPACE/V13F/V29-kernel.config"
-          cp "$GITHUB_WORKSPACE/V13-report/README.txt" "$GITHUB_WORKSPACE/V13F/"
-          cd "$GITHUB_WORKSPACE/V13F"
-          wc -c Image
-          sha256sum Image V29-kernel.config > SHA256SUMS
-      - name: Upload linked kernel Image only
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: A21s-SDK35-V29-ION-Bridge-raw-kernel-UNTESTED
-          path: V13F/
-          if-no-files-found: error
-      - name: Upload diagnostic report only
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: A21s-SDK35-V29-ION-Bridge-full-build-report
-          path: V13-report/
-          if-no-files-found: warn
- "$GITHUB_WORKSPACE/V13-report/system-heap-symbols.txt"
+          grep -Eq ' U ion_alloc_dmabuf$' "$GITHUB_WORKSPACE/V13-report/system-heap-symbols.txt"
           grep -Fx '4.19.325-Rakesh' out/include/config/kernel.release
           grep -F '#define UTS_RELEASE "4.19.325-Rakesh"' out/include/generated/utsrelease.h
           llvm-nm --defined-only out/vmlinux > "$GITHUB_WORKSPACE/V13-report/vmlinux-symbols.txt"
