@@ -1,0 +1,39 @@
+name: V68 A21s stock audio reference
+on:
+  push:
+    branches: [a21s-sdk35-v68-stock-abox]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  stock-audio:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch and verify exact stock firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, pathlib, urllib.request
+          source = 'https://raw.githubusercontent.com/leddaz-dump-stash/samsung_a21s_dump/1d72538f6357cba98f6b61e216b4c2d49feaced2/vendor/'
+          files = {"APDV_AUDIO_SLSI.bin":"21558cdd83f4a3607c60056358585f12013aeaa8","AP_AUDIO_SLSI.bin":"6e7d2eff65e518835e4ab690dd2e6ef5d7a1ed43","SoundBoosterParam.bin":"52826d49852972bfb047305475180f27946ca987","abox_tplg.bin":"067108c6a4c6157f3ab616d765a33288c2bbe512","abox_tplg.conf":"e267b46da82ecffea27da2ddba335827045d838a","calliope_dram.bin":"74ba0ebf0ce91b175ee67d2c103c0719a931884c","calliope_dram_2.bin":"f0c0f81438e9f2f50ac2b0892a0952adbcec2967","calliope_sram.bin":"dc1bd88929e9e519db1e7757c9d913a7ddefe149","calliope_sram_2.bin":"f7e02edad0d0176ef1b1bcf3dfd3f5e84d70f442","listenbackeffect.bin":"bbe6d68bbc0aeb580b619220ed10c0e6c04562","rxse.bin":"a350b6405364c93861f9c0c6b67bb7e5df765477","sb_others.bin":"732040f4fa78c0ac2a3b3a79bb2c2770d9ef2321","txse1.bin":"0598984412ce95418831702ac4bbd43f61cae2de","txse2.bin":"5727396d25b6b0da1a7fb9ab692cb966701ba48d"}
+          out = pathlib.Path('reference')
+          (out/'firmware').mkdir(parents=True)
+          (out/'etc').mkdir()
+          report = {}
+          for name, expected in files.items():
+              data = urllib.request.urlopen(source+'firmware/'+name, timeout=60).read()
+              actual = hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
+              assert actual == expected, (name, actual, expected)
+              (out/'firmware'/name).write_bytes(data)
+              report[name] = {'size':len(data),'git_blob_sha1':actual,'sha256':hashlib.sha256(data).hexdigest()}
+          for name in ['mixer_paths.xml','mixer_gains.xml','audio_board_info.xml']:
+              (out/'etc'/name).write_bytes(urllib.request.urlopen(source+'etc/'+name, timeout=60).read())
+          (out/'manifest.json').write_text(json.dumps(report,indent=2))
+          (out/'README.txt').write_text('Stock A217FXXU8DVF6 audio reference only. Not flashable. Not a vendor image.\n')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: A21s-V68-stock-ABOX-reference
+          path: reference/
+          if-no-files-found: error
