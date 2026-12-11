@@ -1,0 +1,523 @@
+name: A21s SDK35 V53 DMA-BUF Lock Fix — Rakesh Edition
+on:
+  push:
+    branches: [a21s-sdk35-v53-dmabuf-lock]
+    paths: ['.github/workflows/a21s-sdk35-v53-dmabuf-lock.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: mustvfa/android_kernel_samsung_exynos850
+          ref: 4a2052095396bc96bdc7726be72beff0c2c5c7d1
+          submodules: recursive
+          persist-credentials: false
+          path: src
+      - name: Pin Starlight BakaSU revision
+        working-directory: src
+        run: |
+          set -euo pipefail
+          test "$(git -C KernelSU rev-parse HEAD)" = 2489b38582a08fee7b586d05185da5e5d12c6a5c
+          # Do not recursively fetch shallow nested repositories during the pin.
+          # Fetch the pinned commit without changing existing shallow boundaries.
+          target=4ca505a878d9a3d9584417ef6b7fa443f2e516d5
+          if ! git -C KernelSU cat-file -e "$target^{commit}" 2>/dev/null; then
+            git -C KernelSU -c fetch.recurseSubmodules=false fetch --no-recurse-submodules origin "$target"
+          fi
+          git -C KernelSU -c submodule.recurse=false checkout --detach "$target"
+          test "$(git -C KernelSU rev-parse HEAD)" = 4ca505a878d9a3d9584417ef6b7fa443f2e516d5
+          git -C KernelSU submodule update --init --recursive
+          mkdir -p "$GITHUB_WORKSPACE/V13-report"
+          git -C KernelSU rev-parse HEAD > "$GITHUB_WORKSPACE/V13-report/bakasu-revision.txt"
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache cpio flex libelf-dev libncurses-dev libssl-dev lz4 perl python3 rsync unzip zip zstd
+      - name: Download original Android Clang
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/clang"
+          archive="$RUNNER_TEMP/clang-r547379.tar.gz"
+          for attempt in 1 2 3; do
+            if curl -fL --retry 5 --retry-all-errors -o "$archive" 'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz' && gzip -t "$archive"; then
+              break
+            fi
+            rm -f "$archive"
+          done
+          test -s "$archive"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/clang"
+          rm -f "$archive"
+          echo "$RUNNER_TEMP/clang/bin" >> "$GITHUB_PATH"
+      - name: Apply LZ4HC, LZORLE and unfair rwsem patches
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          def replace(path, old, new):
+              p = Path(path)
+              s = p.read_text()
+              assert s.count(old) == 1, (path, old)
+              p.write_text(s.replace(old, new))
+          replace('fs/f2fs/Kconfig', 'config F2FS_FS_ZSTD\n', 'config F2FS_FS_LZ4HC\n\tbool "LZ4 high compression support"\n\tdepends on F2FS_FS_LZ4\n\tselect LZ4HC_COMPRESS\n\tdefault n\n\nconfig F2FS_FS_ZSTD\n')
+          replace('fs/f2fs/compress.c', '\tcc->private = f2fs_kvmalloc(F2FS_I_SB(cc->inode),\n\t\t\t\tLZ4_MEM_COMPRESS, GFP_NOFS);', '#ifdef CONFIG_F2FS_FS_LZ4HC\n\tcc->private = f2fs_kvmalloc(F2FS_I_SB(cc->inode),\n\t\t\t\tLZ4HC_MEM_COMPRESS, GFP_NOFS);\n#else\n\tcc->private = f2fs_kvmalloc(F2FS_I_SB(cc->inode),\n\t\t\t\tLZ4_MEM_COMPRESS, GFP_NOFS);\n#endif')
+          old = '\tlen = LZ4_compress_default(cc->rbuf, cc->cbuf->cdata, cc->rlen,\n\t\t\t\t\t\tcc->clen, cc->private);'
+          replace('fs/f2fs/compress.c', old, '#ifdef CONFIG_F2FS_FS_LZ4HC\n\tlen = LZ4_compress_HC(cc->rbuf, cc->cbuf->cdata, cc->rlen,\n\t\t\t\tcc->clen, LZ4HC_DEFAULT_CLEVEL, cc->private);\n#else\n' + old + '\n#endif')
+          replace("fs/f2fs/Kconfig", "config F2FS_FS_LZ4\n", "config F2FS_FS_LZORLE\n\tbool \"LZO-RLE compression support\"\n\tdepends on F2FS_FS_LZO\n\tdefault n\n\thelp\n\t  Enable the optional LZO-RLE F2FS compression algorithm.\n\nconfig F2FS_FS_LZ4\n")
+          replace("fs/f2fs/f2fs.h", "\tCOMPRESS_ZSTD,\n\tCOMPRESS_MAX,", "\tCOMPRESS_ZSTD,\n\tCOMPRESS_LZORLE,\n\tCOMPRESS_MAX,")
+          replace("fs/f2fs/compress.c", "static const struct f2fs_compress_ops f2fs_lzo_ops = {", "#ifdef CONFIG_F2FS_FS_LZORLE\nstatic int lzorle_compress_pages(struct compress_ctx *cc)\n{\n\tint ret;\n\n\tret = lzorle1x_1_compress(cc->rbuf, cc->rlen, cc->cbuf->cdata,\n\t\t\t\t\t&cc->clen, cc->private);\n\tif (ret != LZO_E_OK)\n\t\treturn -EIO;\n\treturn 0;\n}\n\nstatic const struct f2fs_compress_ops f2fs_lzorle_ops = {\n\t.init_compress_ctx\t= lzo_init_compress_ctx,\n\t.destroy_compress_ctx\t= lzo_destroy_compress_ctx,\n\t.compress_pages\t\t= lzorle_compress_pages,\n\t.decompress_pages\t= lzo_decompress_pages,\n};\n#endif\n\nstatic const struct f2fs_compress_ops f2fs_lzo_ops = {")
+          replace("fs/f2fs/compress.c", "#ifdef CONFIG_F2FS_FS_ZSTD\n\t&f2fs_zstd_ops,\n#else\n\tNULL,\n#endif\n};", "#ifdef CONFIG_F2FS_FS_ZSTD\n\t&f2fs_zstd_ops,\n#else\n\tNULL,\n#endif\n#ifdef CONFIG_F2FS_FS_LZORLE\n\t&f2fs_lzorle_ops,\n#else\n\tNULL,\n#endif\n};")
+          replace("fs/f2fs/super.c", "\t\t\t\t\t\t\t\tCOMPRESS_ZSTD;\n\t\t\t} else {", "\t\t\t\t\t\t\t\tCOMPRESS_ZSTD;\n#ifdef CONFIG_F2FS_FS_LZORLE\n\t\t\t} else if (!strcmp(name, \"lzo-rle\")) {\n\t\t\t\tF2FS_OPTION(sbi).compress_algorithm =\n\t\t\t\t\t\t\t\tCOMPRESS_LZORLE;\n#endif\n\t\t\t} else {")
+          replace("fs/f2fs/super.c", "\tcase COMPRESS_ZSTD:\n\t\talgtype = \"zstd\";\n\t\tbreak;", "\tcase COMPRESS_ZSTD:\n\t\talgtype = \"zstd\";\n\t\tbreak;\n\tcase COMPRESS_LZORLE:\n\t\talgtype = \"lzo-rle\";\n\t\tbreak;")
+          import re
+          fields = set("i_sem i_gc_rwsem i_xattr_sem nat_tree_lock curseg_lock io_rwsem bio_list_lock sb_lock io_order_lock cp_rwsem node_write node_change quota_sem gc_lock pin_sem".split())
+          root = Path('fs/f2fs')
+          h = root / 'f2fs.h'
+          s = h.read_text()
+          for field in sorted(fields):
+              s, count = re.subn(r'\bstruct rw_semaphore (?=' + re.escape(field) + r'\b)', 'struct f2fs_rwsem ', s)
+              assert count == 1, (field, count)
+          h.write_text(s)
+          functions = "init_rwsem down_read down_read_trylock down_read_nested up_read down_write down_write_trylock up_write rwsem_is_locked".split()
+          names = {f: 'f2fs_' + f for f in functions}
+          names['init_rwsem'] = 'init_f2fs_rwsem'
+          call = re.compile(r'\b(' + '|'.join(functions) + r')\s*\(')
+          target = re.compile(r'(?:->|\.)(' + '|'.join(sorted(fields)) + r')(?:\[[^\]]+\])?\s*$')
+          counts = dict.fromkeys(fields, 0)
+          for p in sorted(root.glob('*')):
+              if p.suffix not in ('.c', '.h'):
+                  continue
+              s = p.read_text()
+              edits = []
+              for m in call.finditer(s):
+                  depth = 0
+                  pos = m.end()
+                  while pos < len(s):
+                      c = s[pos]
+                      if c in '([':
+                          depth += 1
+                      elif c in ')]':
+                          if depth == 0:
+                              break
+                          depth -= 1
+                      elif c == ',' and depth == 0:
+                          break
+                      pos += 1
+                  arg = s[m.end():pos].strip()
+                  t = target.search(arg)
+                  if arg.startswith('&') and t:
+                      counts[t.group(1)] += 1
+                      edits.append((m.start(1), m.end(1), names[m.group(1)]))
+              for a, b, v in reversed(edits):
+                  s = s[:a] + v + s[b:]
+              if edits:
+                  p.write_text(s)
+          assert all(counts.values()), counts
+          print('V11 converted private lock call counts:', counts)
+          replace('fs/f2fs/f2fs.h', "struct f2fs_mount_info {", "/* Reader-unfair F2FS rwsems, adapted from upstream e4544b63a7ee,\n * c7f91bd41029 and ef510682af3d. Keep VFS and other locks unchanged.\n */\nstruct f2fs_rwsem {\n\tstruct rw_semaphore internal_rwsem;\n#ifdef CONFIG_F2FS_UNFAIR_RWSEM\n\twait_queue_head_t read_waiters;\n#endif\n};\n\n#define init_f2fs_rwsem(sem) \\\ndo { \\\n\tstatic struct lock_class_key __key; \\\n\t__init_f2fs_rwsem((sem), #sem, &__key); \\\n} while (0)\n\nstatic inline void __init_f2fs_rwsem(struct f2fs_rwsem *sem,\n\t\tconst char *name, struct lock_class_key *key)\n{\n\t__init_rwsem(&sem->internal_rwsem, name, key);\n#ifdef CONFIG_F2FS_UNFAIR_RWSEM\n\tinit_waitqueue_head(&sem->read_waiters);\n#endif\n}\n\nstatic inline void f2fs_down_read(struct f2fs_rwsem *sem)\n{\n#ifdef CONFIG_F2FS_UNFAIR_RWSEM\n\twait_event(sem->read_waiters, down_read_trylock(&sem->internal_rwsem));\n#else\n\tdown_read(&sem->internal_rwsem);\n#endif\n}\n\nstatic inline int f2fs_down_read_trylock(struct f2fs_rwsem *sem)\n{\n\treturn down_read_trylock(&sem->internal_rwsem);\n}\n\n#ifdef CONFIG_DEBUG_LOCK_ALLOC\nstatic inline void f2fs_down_read_nested(struct f2fs_rwsem *sem, int subclass)\n{\n\tdown_read_nested(&sem->internal_rwsem, subclass);\n}\n#else\n#define f2fs_down_read_nested(sem, subclass) f2fs_down_read(sem)\n#endif\n\nstatic inline void f2fs_up_read(struct f2fs_rwsem *sem)\n{\n\tup_read(&sem->internal_rwsem);\n}\n\nstatic inline void f2fs_down_write(struct f2fs_rwsem *sem)\n{\n\tdown_write(&sem->internal_rwsem);\n}\n\nstatic inline int f2fs_down_write_trylock(struct f2fs_rwsem *sem)\n{\n\treturn down_write_trylock(&sem->internal_rwsem);\n}\n\nstatic inline void f2fs_up_write(struct f2fs_rwsem *sem)\n{\n\tup_write(&sem->internal_rwsem);\n#ifdef CONFIG_F2FS_UNFAIR_RWSEM\n\twake_up_all(&sem->read_waiters);\n#endif\n}\n\nstatic inline int f2fs_rwsem_is_locked(struct f2fs_rwsem *sem)\n{\n\treturn rwsem_is_locked(&sem->internal_rwsem);\n}\n\nstruct f2fs_mount_info {")
+          replace('fs/f2fs/f2fs.h', "#include <linux/uio.h>", "#include <linux/uio.h>\n#include <linux/rwsem.h>\n#include <linux/wait.h>")
+          with (root / 'Kconfig').open('a') as f:
+              f.write("\nconfig F2FS_UNFAIR_RWSEM\n\tbool \"F2FS unfair rw_semaphore\"\n\tdepends on F2FS_FS && BLK_CGROUP\n\tdefault n\n\thelp\n\t  Use reader-unfair F2FS semaphores for the selected private locks.\n")
+          replace("drivers/dma-buf/heaps/Kconfig", "config DMABUF_HEAPS_DEFERRED_FREE\n\ttristate\n", "config DMABUF_HEAPS_DEFERRED_FREE\n\ttristate \"DMA-BUF deferred free helper\"\n\tdepends on DMABUF_HEAPS\n")
+          replace("drivers/dma-buf/heaps/Kconfig", "config DMABUF_HEAPS_PAGE_POOL\n\ttristate\n", "config DMABUF_HEAPS_PAGE_POOL\n\ttristate \"DMA-BUF page pool helper\"\n\tdepends on DMABUF_HEAPS\n")
+          replace("drivers/dma-buf/heaps/page_pool.c", "struct shrinker pool_shrinker = {", "static struct shrinker pool_shrinker = {")
+          replace("drivers/dma-buf/heaps/deferred-free-helper.c", "wait_queue_head_t freelist_waitqueue;\nstruct task_struct *freelist_task;", "static wait_queue_head_t freelist_waitqueue;\nstatic struct task_struct *freelist_task;")
+          PY
+          git diff --check
+          git diff > "$GITHUB_WORKSPACE/V11-source.patch"
+      - name: Checkout donor GPU driver
+        uses: actions/checkout@v4
+        with:
+          repository: rsuntk/android_kernel_samsung_exynos850-5.10
+          ref: df6fec60b1df813b58d7076c41990479d149fc27
+          path: donor
+          persist-credentials: false
+          sparse-checkout: |
+            drivers/gpu/arm/b_r49p1
+            include/uapi/gpu/arm/b_r49p1
+            include/linux/b_r49p1
+      - name: Import r49p1 and wire up optional Android V GPU choice
+        working-directory: src
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/V13-report"
+          test ! -e drivers/gpu/arm/b_r49p1
+          cp -a ../donor/drivers/gpu/arm/b_r49p1 drivers/gpu/arm/
+          test ! -e include/uapi/gpu/arm/b_r49p1
+          mkdir -p include/uapi/gpu/arm
+          cp -a ../donor/include/uapi/gpu/arm/b_r49p1 include/uapi/gpu/arm/
+          test ! -e include/linux/b_r49p1
+          cp -a ../donor/include/linux/b_r49p1 include/linux/
+          test -s include/linux/b_r49p1/version_compat_defs.h
+          python3 - <<'PY'
+          from pathlib import Path
+          def replace(path, old, new):
+              p=Path(path)
+              s=p.read_text()
+              assert s.count(old)==1,(path,old)
+              p.write_text(s.replace(old,new,1))
+          replace('arch/arm64/Kconfig.platforms','config SOC_EXYNOS3830_ANDROID_VERSION_T\n','config SOC_EXYNOS3830_ANDROID_VERSION_V\n\tbool "Samsung EXYNOS3830 Android version V (experimental)"\n\thelp\n\t  Select the experimental Android V GPU build. This does not establish vendor compatibility.\n\nconfig SOC_EXYNOS3830_ANDROID_VERSION_T\n')
+          replace('drivers/gpu/arm/Kconfig','\tdefault MALI_BIFROST_R32P1 if','\tdefault MALI_BIFROST_R49P1 if SOC_EXYNOS3830_ANDROID_VERSION_V\n\tdefault MALI_BIFROST_R32P1 if')
+          replace('drivers/gpu/arm/Kconfig','endchoice\n','config MALI_BIFROST_R49P1\n\tdepends on MALI_DDK_VERSION\n\tbool "Bifrost r49p1 driver (experimental)"\n\nendchoice\n\nif MALI_BIFROST_R49P1\nsource "drivers/gpu/arm/b_r49p1/Kconfig"\nendif\n')
+          replace('drivers/gpu/arm/Kbuild','ifeq ($(CONFIG_MALI_DDK_VERSION),y)\n','ifeq ($(CONFIG_MALI_DDK_VERSION),y)\n\tifeq ($(CONFIG_MALI_BIFROST_R49P1),y)\n\t\tobj-y += b_r49p1/\n\tendif\n')
+          # Atlas 4.19 already backports mmap_lock; the upstream version check is misleading.
+          assert 'struct rw_semaphore mmap_lock;' in Path('include/linux/mm_types.h').read_text()
+          replace('drivers/gpu/arm/b_r49p1/mali_kbase_mem_linux.h', '#if KERNEL_VERSION(5, 8, 0) > LINUX_VERSION_CODE\n\treturn &current->mm->mmap_sem;\n#else /* KERNEL_VERSION(5, 8, 0) > LINUX_VERSION_CODE */\n\treturn &current->mm->mmap_lock;\n#endif /* KERNEL_VERSION(5, 8, 0) > LINUX_VERSION_CODE */', '\treturn &current->mm->mmap_lock;')
+          p=Path('drivers/gpu/arm/b_r49p1/mali_kbase_mem.c')
+          s=p.read_text()
+          old='MIN(((size_t)PAGE_SIZE - offset), size)'
+          assert s.count(old)==2
+          p.write_text(s.replace(old,'min_t(size_t, (size_t)PAGE_SIZE - offset, size)'))
+          replace(str(p),'MAX(reg->initial_commit,','max_t(u64, reg->initial_commit,')
+          replace(str(p),'MIN(remaining_size, PAGE_SIZE - offset_within_page)','min_t(unsigned long, remaining_size, PAGE_SIZE - offset_within_page)')
+          # Match the donor's uppercase constant-expression helpers, scoped to r49p1 only.
+          compat=Path('include/linux/b_r49p1/atlas_minmax_compat.h')
+          assert not compat.exists()
+          # Keep tokens identical to the original Exynos definitions, including parameter names.
+          gpex=Path('drivers/gpu/arm/exynos/include/gpex_utils.h').read_text().splitlines()
+          assert '#define MIN(x, y) ((x) < (y) ? (x) : (y))' in gpex
+          assert '#define MAX(x, y) ((x) < (y) ? (y) : (x))' in gpex
+          compat.write_text('#ifndef ATLAS_R49P1_MINMAX_COMPAT_H\n#define ATLAS_R49P1_MINMAX_COMPAT_H\n#include <linux/kernel.h>\n#ifndef MIN\n#define MIN(x, y) ((x) < (y) ? (x) : (y))\n#endif\n#ifndef MAX\n#define MAX(x, y) ((x) < (y) ? (y) : (x))\n#endif\n#ifndef MIN_T\n#define MIN_T(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))\n#endif\n#ifndef MAX_T\n#define MAX_T(type, a, b) ((type)(a) > (type)(b) ? (type)(a) : (type)(b))\n#endif\n#endif\n')
+          # Apply to every r49p1 translation unit and its subordinate directories.
+          p=Path('drivers/gpu/arm/b_r49p1/Kbuild')
+          s=p.read_text()
+          assert s.count('subdir-ccflags-y += $(ccflags-y)')==1
+          p.write_text(s.replace('subdir-ccflags-y += $(ccflags-y)','ccflags-y += -include $(srctree)/include/linux/b_r49p1/atlas_minmax_compat.h\nsubdir-ccflags-y += $(ccflags-y)'))
+          import re
+          report=[]
+          for p in sorted(Path('drivers/gpu/arm/b_r49p1').rglob('*')):
+              if p.suffix not in ('.c','.h') or not p.is_file():
+                  continue
+              for n,line in enumerate(p.read_text(errors='replace').splitlines(),1):
+                  if re.search(r'\b(?:MIN|MAX|MIN_T|MAX_T)\s*\(',line):
+                      report.append(f'{p}:{n}:{line.strip()}')
+          Path('../V13-report/minmax-references.txt').write_text('\n'.join(report)+'\n')
+          # The Atlas tree already provides the same two GPU power tracepoints.
+          # Reuse its event declarations and avoid donor CREATE_TRACE_POINTS.
+          import difflib
+          root=Path('drivers/gpu/arm/b_r49p1')
+          central=Path('include/trace/events/gpu_power.h').read_text()
+          assert 'TP_PROTO(unsigned int state, unsigned int gpu_id)' in central
+          assert 'TP_PROTO(u32 gpu_id, u32 uid, u64 start_time_ns, u64 end_time_ns,' in central
+          provider=Path('drivers/gpu/trace/trace_gpu_power.c').read_text()
+          assert 'EXPORT_TRACEPOINT_SYMBOL(gpu_frequency);' in provider
+          assert 'EXPORT_TRACEPOINT_SYMBOL(gpu_work_period);' in provider
+          trace_diff=[]
+          for event,config in [('frequency','CONFIG_TRACE_POWER_GPU_FREQUENCY'),('work_period','CONFIG_TRACE_POWER_GPU_WORK_PERIOD')]:
+              p=root/f'mali_power_gpu_{event}_trace.c'
+              before=p.read_text()
+              token=f'#ifndef {config}'
+              assert before.count(token)==1, p
+              after=before.replace(token,f'#if !defined({config}) && !defined(CONFIG_TRACE_GPU_POWER)',1)
+              p.write_text(after)
+              trace_diff.extend(difflib.unified_diff(before.splitlines(True),after.splitlines(True),fromfile='a/'+str(p),tofile='b/'+str(p)))
+              p=root/f'mali_power_gpu_{event}_trace.h'
+              before=p.read_text()
+              marker=f'#ifndef _TRACE_POWER_GPU_{event.upper()}_MALI'
+              assert before.count(marker)==1,p
+              prefix,body=before.split(marker,1)
+              after=prefix+'#ifdef CONFIG_TRACE_GPU_POWER\n#include <trace/events/gpu_power.h>\n#else\n'+marker+body+'\n#endif /* CONFIG_TRACE_GPU_POWER */\n'
+              p.write_text(after)
+              trace_diff.extend(difflib.unified_diff(before.splitlines(True),after.splitlines(True),fromfile='a/'+str(p),tofile='b/'+str(p)))
+          Path('../V13-report/V13F-tracepoint-fix.patch').write_text(''.join(trace_diff))
+          PY
+          git diff --check
+          git diff > "$GITHUB_WORKSPACE/V13-report/V13-tracked-changes.patch"
+          git status --short > "$GITHUB_WORKSPACE/V13-report/source-status.txt"
+          printf '%s\n' 'V34: V30 boot-tested ION-backed system heaps plus experimental ordinary camera/camera-uncached DMA heap frontend to existing A21s camera_heap (11 MiB shared capacity). No protected heap emulation, no DT edits, no SELinux edits. Donor separate carveout semantics not reproduced. SDK35 HAL/device boot untested. Raw Image not flash-ready.' > "$GITHUB_WORKSPACE/V13-report/README.txt"
+      - name: V29 preserve Exynos ION exporter for system DMA heaps
+        working-directory: src
+        run: |
+          set -euo pipefail
+          grep -Fq 'BUG_ON(attachment->dmabuf->ops != &ion_dma_buf_ops);' drivers/staging/android/ion/ion_exynos.c
+          grep -Fq 'heap->name = "ion_system_heap";' drivers/staging/android/ion/ion_system_heap.c
+          grep -Fq 'exp_info.ops = &ion_dma_buf_ops;' drivers/staging/android/ion/ion.c
+          grep -Fq 'module_init(system_heap_create);' drivers/dma-buf/heaps/system_heap.c
+          cat > drivers/dma-buf/heaps/system_heap.c <<'EOF'
+          // SPDX-License-Identifier: GPL-2.0
+          /*
+           * A21s experimental DMA-heap frontend to the existing Exynos ION
+           * system heap. Preserve the ION exporter ABI required by DECON.
+           * No protected, camera-specific or secure heaps are emulated.
+           */
+          #include <linux/dma-heap.h>
+          #include <linux/dma-buf.h>
+          #include <linux/ion_exynos.h>
+          #include <linux/err.h>
+          #include <linux/init.h>
+          #include <linux/module.h>
+          #include <linux/kernel.h>
+          
+          static struct dma_buf *a21s_system_alloc(struct dma_heap *heap,
+                                                 unsigned long len,
+                                                 unsigned long fd_flags,
+                                                 unsigned long heap_flags)
+          {
+              if (!len || heap_flags)
+                  return ERR_PTR(-EINVAL);
+              return ion_alloc_dmabuf("ion_system_heap", len, ION_FLAG_CACHED);
+          }
+          
+          static struct dma_buf *a21s_system_uncached_alloc(struct dma_heap *heap,
+                                                          unsigned long len,
+                                                          unsigned long fd_flags,
+                                                          unsigned long heap_flags)
+          {
+              if (!len || heap_flags)
+                  return ERR_PTR(-EINVAL);
+              return ion_alloc_dmabuf("ion_system_heap", len, 0);
+          }
+          
+          static const struct dma_heap_ops a21s_system_ops = {
+              .allocate = a21s_system_alloc,
+          };
+          static const struct dma_heap_ops a21s_system_uncached_ops = {
+              .allocate = a21s_system_uncached_alloc,
+          };
+          
+          static int __init a21s_ion_dma_heap_init(void)
+          {
+              struct dma_heap_export_info info = {
+                  .name = "system",
+                  .ops = &a21s_system_ops,
+                  .priv = NULL,
+              };
+              struct dma_heap *cached, *uncached;
+          
+              cached = dma_heap_add(&info);
+              if (IS_ERR(cached))
+                  return PTR_ERR(cached);
+          
+              info.name = "system-uncached";
+              info.ops = &a21s_system_uncached_ops;
+              uncached = dma_heap_add(&info);
+              if (IS_ERR(uncached)) {
+                  dma_heap_put(cached);
+                  return PTR_ERR(uncached);
+              }
+          
+              pr_info("A21s V29: ION-backed system DMA heaps registered\n");
+              return 0;
+          }
+          late_initcall(a21s_ion_dma_heap_init);
+          MODULE_LICENSE("GPL v2");
+          EOF
+          git diff --check -- drivers/dma-buf/heaps/system_heap.c
+          git diff -- drivers/dma-buf/heaps/system_heap.c > "$GITHUB_WORKSPACE/V13-report/V29-ion-backed-system-heaps.patch"
+      - name: V34 add ordinary camera DMA heap frontends
+        working-directory: src
+        run: |
+          set -euo pipefail
+          grep -Fq 'ion_alloc_dmabuf("ion_system_heap", len, ION_FLAG_CACHED)' drivers/dma-buf/heaps/system_heap.c
+          grep -Fq 'BUG_ON(attachment->dmabuf->ops != &ion_dma_buf_ops);' drivers/staging/android/ion/ion_exynos.c
+          cat >> drivers/dma-buf/heaps/system_heap.c <<'EOF'
+          /* V34: normal camera allocations only; no protected allocation aliases. */
+          #include <linux/of.h>
+          #include <linux/string.h>
+          
+          static struct dma_buf *a21s_camera_alloc(struct dma_heap *heap,
+                                                  unsigned long len,
+                                                  unsigned long fd_flags,
+                                                  unsigned long heap_flags)
+          {
+              if (!len || heap_flags)
+                  return ERR_PTR(-EINVAL);
+              return ion_alloc_dmabuf("camera_heap", len, ION_FLAG_CACHED);
+          }
+          
+          static struct dma_buf *a21s_camera_uncached_alloc(struct dma_heap *heap,
+                                                           unsigned long len,
+                                                           unsigned long fd_flags,
+                                                           unsigned long heap_flags)
+          {
+              if (!len || heap_flags)
+                  return ERR_PTR(-EINVAL);
+              return ion_alloc_dmabuf("camera_heap", len, 0);
+          }
+          
+          static const struct dma_heap_ops a21s_camera_ops = {
+              .allocate = a21s_camera_alloc,
+          };
+          static const struct dma_heap_ops a21s_camera_uncached_ops = {
+              .allocate = a21s_camera_uncached_alloc,
+          };
+          
+          static int __init a21s_camera_dma_heap_init(void)
+          {
+              struct device_node *np;
+              const char *name;
+              bool supported;
+              struct dma_heap *cached, *uncached;
+              struct dma_heap_export_info info = {
+                  .name = "camera",
+                  .ops = &a21s_camera_ops,
+                  .priv = NULL,
+              };
+          
+              np = of_find_node_by_path("/reserved-memory/camera_contig");
+              if (!np) {
+                  pr_warn("A21s V34: camera_contig absent, skipping camera heaps\n");
+                  return 0;
+              }
+              supported = of_device_is_compatible(np, "exynos9820-ion") &&
+                  !of_property_read_string(np, "ion,heapname", &name) &&
+                  !strcmp(name, "camera_heap") &&
+                  !of_property_read_bool(np, "ion,untouchable") &&
+                  !of_property_read_bool(np, "ion,reusable");
+              of_node_put(np);
+              if (!supported) {
+                  pr_warn("A21s V34: unsupported camera carveout, skipping camera heaps\n");
+                  return 0;
+              }
+          
+              cached = dma_heap_add(&info);
+              if (IS_ERR(cached))
+                  return PTR_ERR(cached);
+              info.name = "camera-uncached";
+              info.ops = &a21s_camera_uncached_ops;
+              uncached = dma_heap_add(&info);
+              if (IS_ERR(uncached)) {
+                  dma_heap_put(cached);
+                  return PTR_ERR(uncached);
+              }
+              pr_info("A21s V34: ordinary ION-backed camera DMA heaps registered\n");
+              return 0;
+          }
+          late_initcall(a21s_camera_dma_heap_init);
+          EOF
+          git diff --check -- drivers/dma-buf/heaps/system_heap.c
+          git diff -- drivers/dma-buf/heaps/system_heap.c > "$GITHUB_WORKSPACE/V13-report/V34-camera-ion-bridge.patch"
+          git diff --exit-code -- drivers/staging/android/ion/ion_exynos.c
+      - name: V42 capture panic before Samsung snapshot flood
+        working-directory: src
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("kernel/panic.c")
+          s=p.read_text()
+          old="\tdbg_snapshot_prepare_panic();\n\tdbg_snapshot_dump_panic(buf, (size_t)strnlen(buf, sizeof(buf)));"
+          assert s.count(old)==1
+          assert s.count("\tkmsg_dump(KMSG_DUMP_PANIC);")==1
+          s=s.replace("\tkmsg_dump(KMSG_DUMP_PANIC);","/* V42: panic kmsg was captured before the verbose snapshot. */",1)
+          new=("\t/* V42 diagnostic only: preserve original panic reason and stack. */\n"
+               "\tpr_emerg(\"A21s V42 early panic: %s\\n\", buf);\n"
+               "\tif (!test_taint(TAINT_DIE) && oops_in_progress <= 1)\n"
+               "\t\tdump_stack();\n"
+               "\tprintk_safe_flush_on_panic();\n"
+               "\tkmsg_dump(KMSG_DUMP_PANIC);\n"
+               +old)
+          s=s.replace(old,new,1)
+          assert s.index("kmsg_dump(KMSG_DUMP_PANIC);")<s.index("dbg_snapshot_dump_panic(buf")
+          p.write_text(s)
+          PY
+          git diff --check -- kernel/panic.c
+          git diff -- kernel/panic.c > "$GITHUB_WORKSPACE/V13-report/V42-early-panic.patch"
+          printf '%s\n' 'V42 diagnostic-only: V35 camera/system bridge retained; captures panic reason before Samsung snapshot task dump. Does not fix the panic; no vendor, fstab, DT, policy or protection changes. Raw Image untested.' > "$GITHUB_WORKSPACE/V13-report/README.txt"
+      - name: V53 remove recursive DMA-BUF name spinlock
+        working-directory: src
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("drivers/dma-buf/dma-buf.c")
+          s=p.read_text()
+          old="\tspin_lock(&dmabuf->name_lock);\n\tkfree(dmabuf->name);\n\tdmabuf->name = name;\n\tspin_unlock(&dmabuf->name_lock);\n\nout_unlock:"
+          new="\tkfree(dmabuf->name);\n\tdmabuf->name = name;\n\nout_unlock:"
+          assert s.count(old)==1
+          assert s.count("mutex_lock(&dmabuf->lock);\n\tspin_lock(&dmabuf->name_lock);\n\tif (!list_empty(&dmabuf->attachments))")==1
+          assert s.count("out_unlock:\n\tspin_unlock(&dmabuf->name_lock);\n\tmutex_unlock(&dmabuf->lock);")==1
+          p.write_text(s.replace(old,new,1))
+          PY
+          git diff --check -- drivers/dma-buf/dma-buf.c
+          git diff -- drivers/dma-buf/dma-buf.c > "$GITHUB_WORKSPACE/V13-report/V53-dmabuf-name-lock.patch"
+          printf '%s\n' 'V53: remove recursive name_lock acquisition and matching unlock in DMA-BUF name setter. Preserve outer spinlock, mutex, attachment checks, V42 diagnostics, ION exporter, camera heaps and kernel config. Audio and other HAL compatibility not established. Raw Image not flash-ready.' > "$GITHUB_WORKSPACE/V13-report/README.txt"
+      - name: Configure V53 with r49p1 and ION-backed DMA heaps
+        working-directory: src
+        run: |
+          set -euo pipefail
+          export ARCH=arm64 LLVM=1 LLVM_IAS=1
+          export KBUILD_BUILD_USER=Rakesh
+          clang --version
+          make ARCH=arm64 O=out CC=clang exynos850-a21snsxx_defconfig
+          bash scripts/config --file out/.config -e F2FS_FS_LZ4 -e F2FS_FS_LZ4HC -e F2FS_FS_LZO -e F2FS_FS_LZORLE -e F2FS_UNFAIR_RWSEM -e SLAB_FREELIST_RANDOM -e SLAB_FREELIST_HARDENED -e DMABUF_HEAPS_PAGE_POOL -e DMABUF_HEAPS_DEFERRED_FREE -e DMABUF_HEAPS_SYSTEM
+          bash scripts/config --file out/.config -d SOC_EXYNOS3830_ANDROID_VERSION_S -d SOC_EXYNOS3830_ANDROID_VERSION_T -e SOC_EXYNOS3830_ANDROID_VERSION_V -d MALI_BIFROST_R19P0 -d MALI_BIFROST_R25P1 -d MALI_BIFROST_R26P0 -d MALI_BIFROST_R32P1 -d MALI_BIFROST_R38P1 -e MALI_BIFROST_R49P1 -e MALI_MIDGARD -d MALI_CSF_SUPPORT
+          bash scripts/config --file out/.config -d INIT_STACK_NONE -d INIT_STACK_ALL_PATTERN -e INIT_STACK_ALL_ZERO
+          printf '%s\n' '-Rakesh' > localversion-rakesh
+          export LOCALVERSION=''
+          bash scripts/config --file out/.config -d LOCALVERSION_AUTO
+          # The source script honors .scmversion before querying Git.
+          # Preserve source provenance in the report, not the public release suffix.
+          git rev-parse HEAD > "$GITHUB_WORKSPACE/V13-report/kernel-source-revision.txt"
+          : > .scmversion
+          test -f .scmversion && test ! -s .scmversion
+          make ARCH=arm64 O=out CC=clang olddefconfig 2>&1 | tee "$GITHUB_WORKSPACE/V13-report/configure.log"
+          cp out/.config "$GITHUB_WORKSPACE/V13-report/V13-test.config"
+          release=$(make -s ARCH=arm64 O=out CC=clang LOCALVERSION= kernelrelease)
+          test "$release" = "4.19.325-Rakesh" || { echo "Unexpected kernel release: $release"; exit 1; }
+          printf '%s\n' "$release" > "$GITHUB_WORKSPACE/V13-report/kernel-release.txt"
+          grep -Fx CONFIG_INIT_STACK_ALL_ZERO=y out/.config
+          grep -Fx CONFIG_CC_HAS_AUTO_VAR_INIT_ZERO=y out/.config
+          grep -Fx '# CONFIG_SHADOW_CALL_STACK is not set' out/.config
+          grep -Fx CONFIG_F2FS_FS_LZ4HC=y out/.config
+          grep -Fx CONFIG_LZ4HC_COMPRESS=y out/.config
+          grep -Fx CONFIG_F2FS_FS_LZORLE=y out/.config
+          grep -Fx CONFIG_BLK_CGROUP=y out/.config
+          grep -Fx CONFIG_F2FS_UNFAIR_RWSEM=y out/.config
+          grep -Fx CONFIG_SLAB_FREELIST_RANDOM=y out/.config
+          grep -Fx CONFIG_SLAB_FREELIST_HARDENED=y out/.config
+          grep -Fx CONFIG_DMABUF_HEAPS_PAGE_POOL=y out/.config
+          grep -Fx CONFIG_DMABUF_HEAPS_DEFERRED_FREE=y out/.config
+          grep -Fx CONFIG_ION=y out/.config
+          grep -Fx CONFIG_DMABUF_HEAPS_SYSTEM=y out/.config
+          grep -Fx CONFIG_ION_EXYNOS=y out/.config
+          grep -Fx CONFIG_ION_SYSTEM_HEAP=y out/.config
+          grep -Fx CONFIG_ION_CARVEOUT_HEAP=y out/.config
+          grep -Fx CONFIG_DMABUF_HEAPS=y out/.config
+          grep -Fx CONFIG_MALI_BIFROST_R49P1=y out/.config
+          grep -Fx CONFIG_SOC_EXYNOS3830_ANDROID_VERSION_V=y out/.config
+          grep -Fx CONFIG_MALI_MIDGARD=y out/.config
+          grep -Fx CONFIG_TRACE_GPU_POWER=y out/.config
+          grep -Fx CONFIG_MALI_TRACE_POWER_GPU_WORK_PERIOD=y out/.config
+          cp out/.config "$GITHUB_WORKSPACE/V13-report/V13-test.config"
+          make ARCH=arm64 O=out CC=clang LOCALVERSION= -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/V13-report/compile.log"
+          test -s out/vmlinux
+          test -s out/arch/arm64/boot/Image
+          test -s out/drivers/dma-buf/heaps/system_heap.o
+          llvm-nm out/drivers/dma-buf/heaps/system_heap.o > "$GITHUB_WORKSPACE/V13-report/system-heap-symbols.txt"
+          grep -Eq ' U ion_alloc_dmabuf$' "$GITHUB_WORKSPACE/V13-report/system-heap-symbols.txt"
+          grep -F 'a21s_camera_dma_heap_init' "$GITHUB_WORKSPACE/V13-report/system-heap-symbols.txt"
+          grep -Fx '4.19.325-Rakesh' out/include/config/kernel.release
+          grep -F '#define UTS_RELEASE "4.19.325-Rakesh"' out/include/generated/utsrelease.h
+          llvm-nm --defined-only out/vmlinux > "$GITHUB_WORKSPACE/V13-report/vmlinux-symbols.txt"
+          for symbol in __tracepoint_gpu_frequency __tracepoint_gpu_work_period; do
+            test "$(awk -v sym="$symbol" '$NF == sym {n++} END {print n+0}' "$GITHUB_WORKSPACE/V13-report/vmlinux-symbols.txt")" = 1
+          done
+          grep -E ' __tracepoint_gpu_(frequency|work_period)$' "$GITHUB_WORKSPACE/V13-report/vmlinux-symbols.txt" > "$GITHUB_WORKSPACE/V13-report/gpu-tracepoints.txt"
+          rm "$GITHUB_WORKSPACE/V13-report/vmlinux-symbols.txt"
+          llvm-nm out/vmlinux | grep -E ' [Tt] kbase_(device_init|dev_init|mem_init)$' > "$GITHUB_WORKSPACE/V13-report/mali-symbols.txt" || true
+          mkdir -p "$GITHUB_WORKSPACE/V13F"
+          cp out/arch/arm64/boot/Image "$GITHUB_WORKSPACE/V13F/"
+          cp out/.config "$GITHUB_WORKSPACE/V13F/V53-kernel.config"
+          cp "$GITHUB_WORKSPACE/V13-report/README.txt" "$GITHUB_WORKSPACE/V13F/"
+          cd "$GITHUB_WORKSPACE/V13F"
+          wc -c Image
+          sha256sum Image V53-kernel.config > SHA256SUMS
+      - name: Upload linked kernel Image only
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: A21s-SDK35-V53-DMABUF-Lock-raw-kernel-UNTESTED
+          path: V13F/
+          if-no-files-found: error
+      - name: Upload diagnostic report only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: A21s-SDK35-V53-DMABUF-Lock-full-build-report
+          path: V13-report/
+          if-no-files-found: warn
