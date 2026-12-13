@@ -13,8 +13,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          submodules: recursive
+          submodules: false
           persist-credentials: false
+      - name: Detach optional KernelSU integration
+        run: |
+          set -euo pipefail
+          sed -i '/^[[:space:]]*source "drivers\/kernelsu\/Kconfig"/d' drivers/Kconfig
+          sed -i '/^obj-$(CONFIG_KSU)[[:space:]]*+= kernelsu\//d' drivers/Makefile
+          if grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig; then exit 1; fi
       - name: Install dependencies
         run: |
           sudo apt-get update
