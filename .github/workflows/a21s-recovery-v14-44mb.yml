@@ -24,7 +24,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison build-essential cpio flex libelf-dev libncurses-dev libssl-dev lz4 perl python3 rsync unzip zip zstd gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+          sudo apt-get install -y bc bison build-essential ccache cpio flex libelf-dev libncurses-dev libssl-dev lz4 perl python3 rsync unzip zip zstd gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
       - name: Android Clang
         run: |
           set -euo pipefail
@@ -38,6 +38,7 @@ jobs:
           mkdir -p report
           git rev-parse HEAD > report/source-commit.txt
           clang --version > report/compiler.txt
+          ccache --version >> report/compiler.txt
           export ARCH=arm64 LLVM=1 LLVM_IAS=1
           make ARCH=arm64 O=out CC=clang exynos850-a21snsxx_defconfig
           cp out/.config report/base.config
