@@ -1,0 +1,76 @@
+name: A21s recovery V14 compact RAW kernel (no KernelSU)
+on:
+  push:
+    branches: [a21s-recovery-v14-44mb-noksu]
+    paths: ['.github/workflows/a21s-recovery-v14-44mb.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential cpio flex libelf-dev libncurses-dev libssl-dev lz4 perl python3 rsync unzip zip zstd gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+      - name: Android Clang
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/clang"
+          curl -fL --retry 5 'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz' | tar -xz -C "$RUNNER_TEMP/clang"
+          echo "$RUNNER_TEMP/clang/bin" >> "$GITHUB_PATH"
+      - name: Configure and compile
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          git rev-parse HEAD > report/source-commit.txt
+          clang --version > report/compiler.txt
+          export ARCH=arm64 LLVM=1 LLVM_IAS=1
+          make ARCH=arm64 O=out CC=clang exynos850-a21snsxx_defconfig
+          cp out/.config report/base.config
+          bash scripts/config --file out/.config -d KSU -d KSU_MANUAL_HOOK -d CC_OPTIMIZE_FOR_PERFORMANCE -e CC_OPTIMIZE_FOR_SIZE -d DEBUG_INFO -d KALLSYMS_ALL -e IKCONFIG -e IKCONFIG_PROC -e EROFS_FS -e EROFS_FS_ZIP -e EXT4_FS -e F2FS_FS -e RD_XZ
+          make ARCH=arm64 O=out CC=clang olddefconfig
+          cp out/.config report/final.config
+          for cfg in EROFS_FS EROFS_FS_ZIP EXT4_FS F2FS_FS RD_XZ IKCONFIG CC_OPTIMIZE_FOR_SIZE; do
+            grep -Fx "CONFIG_${cfg}=y" out/.config
+          done
+          if grep -Eq '^CONFIG_KSU=[ym]$' out/.config; then exit 1; fi
+          make ARCH=arm64 O=out CC=clang -j"$(nproc)" Image 2>&1 | tee report/compile.log
+          test -s out/arch/arm64/boot/Image
+          python3 - <<'PY'
+          import pathlib, struct
+          p = pathlib.Path('out/arch/arm64/boot/Image')
+          d = p.read_bytes()
+          assert d[56:60] == b'ARM\x64', 'Not a raw ARM64 Image'
+          assert len(d) <= 27303936, f'Raw kernel {len(d)} exceeds 27303936 bytes'
+          PY
+          mkdir -p candidate
+          cp out/arch/arm64/boot/Image candidate/
+          cp out/.config candidate/
+          (cd candidate && sha256sum Image .config > SHA256SUMS)
+      - name: Size report
+        if: always()
+        run: |
+          mkdir -p report
+          if [ -f out/arch/arm64/boot/Image ]; then
+            stat -c 'RAW kernel bytes=%s' out/arch/arm64/boot/Image | tee report/size.txt
+          fi
+          echo 'Maximum RAW kernel: 27303936 bytes; final recovery limit: 44000000 bytes. Based on measured V11 ramdisk compressed with XZ 8 MiB dictionary. Source uses repository defconfig rather than the original V11 config. Hardware boot unverified. Raw Image is not flashable.' >> report/size.txt
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: A21s-V14-RAW-KERNEL-NOT-FLASHABLE
+          path: candidate/
+          include-hidden-files: true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: A21s-V14-build-report
+          path: report/
