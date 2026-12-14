@@ -1,0 +1,100 @@
+name: A21s Hyuga V2 - EROFS and diagnostics
+on:
+  push:
+    branches: [master]
+    paths: ['.github/workflows/a21s-hyuga-v2.yml']
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Hyuga branch or commit
+        default: bringup/a21s-non-gki
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      KBUILD_BUILD_USER: Rakesh
+      KBUILD_BUILD_HOST: github-actions
+    steps:
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev libncurses-dev dwarves device-tree-compiler kmod zip unzip cpio rsync zstd git curl python3 lz4
+      - name: Clone Hyuga and upstream clang
+        env:
+          SOURCE_REF: ${{ inputs.source_ref || 'bringup/a21s-non-gki' }}
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          git clone --depth=1 --branch bringup/a21s-non-gki https://github.com/SaneHyuke/android_kernel_samsung_a21s-6.1.git kernel
+          git -C kernel fetch --depth=1 origin "$SOURCE_REF"
+          git -C kernel checkout --detach FETCH_HEAD
+          git -C kernel rev-parse HEAD | tee report/source-commit.txt
+          git clone --depth=1 https://github.com/SaneHyuke/toolchains.git toolchains
+          git -C toolchains rev-parse HEAD > report/toolchain-repo-commit.txt
+          bash toolchains/fetch-clang.sh clang-r614150
+          tool="$PWD/toolchains/clang/host/linux-x86/clang-r614150"
+          test -x "$tool/bin/clang"
+          echo "CLANG_DIR=$tool" >> "$GITHUB_ENV"
+          "$tool/bin/clang" --version | tee report/clang-version.txt
+      - name: Enable and verify built-in filesystem support
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          export PATH="$CLANG_DIR/bin:$PATH"
+          cfg=arch/arm64/configs/exynos850-a21snsxx_defconfig
+          cp "$cfg" ../report/original-defconfig.txt
+          required=(EXT4_FS EROFS_FS EROFS_FS_XATTR EROFS_FS_POSIX_ACL EROFS_FS_SECURITY EROFS_FS_ZIP F2FS_FS IKCONFIG IKCONFIG_PROC PSTORE PSTORE_RAM PSTORE_CONSOLE PSTORE_PMSG)
+          for key in "${required[@]}"; do
+            scripts/config --file "$cfg" --enable "$key"
+          done
+          git diff -- "$cfg" > ../report/v2-config.diff
+          make ARCH=arm64 LLVM=1 exynos850-a21snsxx_defconfig
+          cp .config ../report/resolved-config.txt
+          for key in "${required[@]}"; do
+            grep -x "CONFIG_${key}=y" .config || { echo "Missing CONFIG_${key}=y"; exit 1; }
+          done | tee ../report/config-check.txt
+      - name: Build using upstream script
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          bash build_kernel.sh 2>&1 | tee ../report/build.log
+      - name: Collect raw kernel and diagnostics
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p report raw
+          if [ -f kernel/.config ]; then cp kernel/.config report/final-config.txt; fi
+          for f in Image Image.gz dts/exynos/exynos3830.dtb; do
+            if [ -f "kernel/arch/arm64/boot/$f" ]; then cp "kernel/arch/arm64/boot/$f" raw/; fi
+          done
+          for f in dtb.img dtbo.img a21s-modules.tar.gz; do
+            if [ -f "kernel/out/a21s/$f" ]; then cp "kernel/out/a21s/$f" raw/; fi
+          done
+          if [ -f kernel/out/a21s/boot.img ]; then
+            bytes=$(stat -c %s kernel/out/a21s/boot.img)
+            printf 'boot.img bytes=%s\nlimit bytes=37748736\n' "$bytes" | tee report/boot-size.txt
+            sha256sum kernel/out/a21s/boot.img > report/upstream-packed-boot-sha256.txt
+            test "$bytes" -le 37748736
+          fi
+          if [ -f raw/Image ]; then
+            python3 -c 'import struct; h=open("raw/Image","rb").read(64); print("ARM64 magic:",h[56:60].hex()); print("text_offset:",hex(struct.unpack_from("<Q",h,8)[0])); print("image_size:",struct.unpack_from("<Q",h,16)[0]); assert h[56:60]==b"ARM\x64"' | tee report/image-header.txt
+          fi
+          if compgen -G 'raw/*' > /dev/null; then sha256sum raw/* > report/raw-sha256.txt; fi
+      - name: Upload build report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: A21s-Hyuga-V2-build-report
+          path: report/
+      - name: Upload raw kernel - NOT FLASHABLE
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: A21s-Hyuga-V2-raw-kernel-NOT-FLASHABLE
+          path: raw/
+          if-no-files-found: error
