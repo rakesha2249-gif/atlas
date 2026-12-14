@@ -43,6 +43,8 @@ jobs:
           make ARCH=arm64 O=out CC=clang exynos850-a21snsxx_defconfig
           cp out/.config report/base.config
           bash scripts/config --file out/.config -d KSU -d KSU_MANUAL_HOOK -d CC_OPTIMIZE_FOR_PERFORMANCE -e CC_OPTIMIZE_FOR_SIZE -d DEBUG_INFO -d KALLSYMS_ALL -e IKCONFIG -e IKCONFIG_PROC -e EROFS_FS -e EROFS_FS_ZIP -e EXT4_FS -e F2FS_FS -e RD_XZ
+          # Recovery-only profile: keep display, touch, camera/flash, storage, USB and crypto.
+          bash scripts/config --file out/.config -d SOUND -d VIDEO_EXYNOS_MFC -d VIDEO_EXYNOS_SMFC -d VIDEO_EXYNOS_SCALER -d VIDEO_EXYNOS_CAMERA_POSTPROCESS -d WLAN -d CFG80211 -d BT -d NFC -d SAMSUNG_NFC -d EXYNOS_GNSS_IF
           make ARCH=arm64 O=out CC=clang olddefconfig
           cp out/.config report/final.config
           for cfg in EROFS_FS EROFS_FS_ZIP EXT4_FS F2FS_FS RD_XZ IKCONFIG CC_OPTIMIZE_FOR_SIZE; do
@@ -56,12 +58,14 @@ jobs:
           p = pathlib.Path('out/arch/arm64/boot/Image')
           d = p.read_bytes()
           assert d[56:60] == b'ARM\x64', 'Not a raw ARM64 Image'
-          assert len(d) <= 27303936, f'Raw kernel {len(d)} exceeds 27303936 bytes'
+          print(f'Raw kernel {len(d)} bytes; budget 27303936 bytes')
           PY
           mkdir -p candidate
           cp out/arch/arm64/boot/Image candidate/
           cp out/.config candidate/
           (cd candidate && sha256sum Image .config > SHA256SUMS)
+          bytes=$(stat -c %s candidate/Image)
+          test "$bytes" -le 27303936
       - name: Size report
         if: always()
         run: |
@@ -69,11 +73,12 @@ jobs:
           if [ -f out/arch/arm64/boot/Image ]; then
             stat -c 'RAW kernel bytes=%s' out/arch/arm64/boot/Image | tee report/size.txt
           fi
-          echo 'Maximum RAW kernel: 27303936 bytes; final recovery limit: 44000000 bytes. Based on measured V11 ramdisk compressed with XZ 8 MiB dictionary. Source uses repository defconfig rather than the original V11 config. Hardware boot unverified. Raw Image is not flashable.' >> report/size.txt
+          echo 'Maximum RAW kernel: 27303936 bytes; final recovery limit: 44000000 bytes. Based on measured V11 ramdisk compressed with XZ 8 MiB dictionary. Source uses repository defconfig rather than the original V11 config. Recovery-only driver reductions: audio, video codecs, WLAN, Bluetooth, NFC and GNSS. Hardware boot unverified. Raw Image is not flashable; oversize candidate may be uploaded for analysis.' >> report/size.txt
       - uses: actions/upload-artifact@v4
-        if: success()
+        if: always()
         with:
           name: A21s-V14-RAW-KERNEL-NOT-FLASHABLE
+          if-no-files-found: warn
           path: candidate/
           include-hidden-files: true
       - uses: actions/upload-artifact@v4
