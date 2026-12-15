@@ -117,45 +117,7 @@ jobs:
         run: |
           set -euo pipefail
           bash build_kernel.sh 2>&1 | tee ../report/build.log
-          grep -E ' [tT] exynos_acpm_mfd_bus_probe
-      - name: Collect raw kernel and diagnostics
-        if: always()
-        run: |
-          set -euo pipefail
-          mkdir -p report raw
-          if [ -f kernel/.config ]; then cp kernel/.config report/final-config.txt; fi
-          for f in Image Image.gz dts/exynos/exynos3830.dtb; do
-            if [ -f "kernel/arch/arm64/boot/$f" ]; then cp "kernel/arch/arm64/boot/$f" raw/; fi
-          done
-          for f in dtb.img dtbo.img a21s-modules.tar.gz; do
-            if [ -f "kernel/out/a21s/$f" ]; then cp "kernel/out/a21s/$f" raw/; fi
-          done
-          if [ -f kernel/out/a21s/boot.img ]; then
-            bytes=$(stat -c %s kernel/out/a21s/boot.img)
-            printf 'boot.img bytes=%s\nlimit bytes=37748736\n' "$bytes" | tee report/boot-size.txt
-            sha256sum kernel/out/a21s/boot.img > report/upstream-packed-boot-sha256.txt
-            test "$bytes" -le 37748736
-          fi
-          if [ -f raw/Image ]; then
-            python3 -c 'import struct; h=open("raw/Image","rb").read(64); print("ARM64 magic:",h[56:60].hex()); print("text_offset:",hex(struct.unpack_from("<Q",h,8)[0])); print("image_size:",struct.unpack_from("<Q",h,16)[0]); assert h[56:60]==b"ARM\x64"' | tee report/image-header.txt
-          fi
-          if [ -f kernel/System.map ]; then cp kernel/System.map report/System.map; fi
-          if [ -f kernel/vmlinux ] && [ -n "${CLANG_DIR:-}" ]; then "$CLANG_DIR/bin/llvm-objdump" -d --disassemble-symbols=fvmap_init kernel/vmlinux > report/fvmap-init-disassembly.txt || true; fi
-          if compgen -G 'raw/*' > /dev/null; then sha256sum raw/* > report/raw-sha256.txt; fi
-      - name: Upload build report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: A21s-Hyuga-V8-build-report
-          path: report/
-      - name: Upload raw kernel - NOT FLASHABLE
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: A21s-Hyuga-V8-raw-kernel-NOT-FLASHABLE
-          path: raw/
-          if-no-files-found: error
- System.map | tee ../report/v8-bus-symbol.txt
+          grep -E ' [tT] exynos_acpm_mfd_bus_probe$' System.map | tee ../report/v8-bus-symbol.txt
       - name: Collect raw kernel and diagnostics
         if: always()
         run: |
