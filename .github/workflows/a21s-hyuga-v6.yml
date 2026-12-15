@@ -1,0 +1,119 @@
+name: A21s Hyuga V6 - ACPM alignment fix
+on:
+  push:
+    branches: [master]
+    paths: ['.github/workflows/a21s-hyuga-v6.yml']
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Hyuga branch or commit
+        default: 3fc04e7141d5a12f25c572a2f84f8fd89bac9e99
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      KBUILD_BUILD_USER: Rakesh
+      KBUILD_BUILD_HOST: github-actions
+    steps:
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev libncurses-dev dwarves device-tree-compiler kmod zip unzip cpio rsync zstd git curl python3 lz4
+      - name: Clone Hyuga and upstream clang
+        env:
+          SOURCE_REF: ${{ inputs.source_ref || '3fc04e7141d5a12f25c572a2f84f8fd89bac9e99' }}
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          git clone --depth=1 --branch bringup/a21s-non-gki https://github.com/SaneHyuke/android_kernel_samsung_a21s-6.1.git kernel
+          git -C kernel fetch --depth=1 origin "$SOURCE_REF"
+          git -C kernel checkout --detach FETCH_HEAD
+          git -C kernel rev-parse HEAD | tee report/source-commit.txt
+          git clone --depth=1 https://github.com/SaneHyuke/toolchains.git toolchains
+          git -C toolchains rev-parse HEAD > report/toolchain-repo-commit.txt
+          bash toolchains/fetch-clang.sh clang-r614150
+          tool="$PWD/toolchains/clang/host/linux-x86/clang-r614150"
+          test -x "$tool/bin/clang"
+          echo "CLANG_DIR=$tool" >> "$GITHUB_ENV"
+          "$tool/bin/clang" --version | tee report/clang-version.txt
+      - name: Fix ACPM MMIO firmware-name alignment
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          changes = json.loads(r'''{"drivers/soc/samsung/acpm/acpm.c":[["static int plugins_init(void)\n","/* ACPM SRAM is Device memory: use aligned MMIO reads before\n * handing firmware names to normal-memory string functions.\n */\nextern size_t acpm_sram_size;\n\nstatic int acpm_copy_fw_name(unsigned int off, char *dst, size_t cap)\n{\n\tsize_t i;\n\tu32 word;\n\n\tif (!acpm_srambase || !off || !cap || off >= acpm_sram_size)\n\t\treturn -EINVAL;\n\tfor (i = 0; i < cap - 1 && i < acpm_sram_size - off; i++) {\n\t\tsize_t pos = (size_t)off + i;\n\t\tsize_t aligned = pos & ~(size_t)3;\n\n\t\tif (acpm_sram_size - aligned < sizeof(word))\n\t\t\tbreak;\n\t\tword = readl_relaxed(acpm_srambase + aligned);\n\t\tdst[i] = (char)(word >> ((pos & 3) * 8));\n\t\tif (!dst[i])\n\t\t\treturn 0;\n\t}\n\tdst[i] = '\\0';\n\treturn -ENAMETOOLONG;\n}\n\nstatic int plugins_init(void)\n"],["\t\tif ((plugins[i].is_attached","\t\tfw_name = NULL;\n\t\tfw_base_addr = NULL;\n\t\tif ((plugins[i].is_attached"],["\t\t\t\tfw_name = (const char *)(acpm_srambase + plugins[i].fw_name);\n\t\t\t\tif (!plugins[i].fw_name) {","\t\t\t\tif (acpm_copy_fw_name(plugins[i].fw_name, name, sizeof(name))) {"],["\t\t\t\tfw_base_addr = acpm_srambase + (plugins[i].base_addr & ~0x1);\n\t\t\t\tif (!plugins[i].base_addr)","\t\t\t\tfw_name = name;\n\t\t\t\tfw_base_addr = acpm_srambase + (plugins[i].base_addr & ~0x1);\n\t\t\t\tif (!plugins[i].base_addr)"],["\t\t\t\tstrncpy(name, fw_name, 50);\n\t\t\t\tname[49]= 0;","\t\t\t\tif (fw_name != name && strscpy(name, fw_name, sizeof(name)) < 0)\n\t\t\t\t\treturn -ENAMETOOLONG;\n\t\t\t\tfw_name = name;"],["if (fw_name && strstr(fw_name, \"dvfs\"))","if (fw_base_addr && fw_name && strstr(fw_name, \"dvfs\"))"],["\t\t\tfw_name = (const char *)(acpm_srambase + plugins[i].fw_name);\n\n\t\t\tif (plugins[i].fw_name && fw_name &&","\t\t\tif (plugins[i].fw_name) {\n\t\t\t\tret = acpm_copy_fw_name(plugins[i].fw_name, name, sizeof(name));\n\t\t\t\tif (ret) {\n\t\t\t\t\tdev_err(exynos_acpm->dev, \"invalid ACPM firmware name for plugin %d: %d\\n\", i, ret);\n\t\t\t\t\treturn ret;\n\t\t\t\t}\n\t\t\t\tfw_name = name;\n\t\t\t}\n\n\t\t\tif (fw_name &&"]],"drivers/soc/samsung/acpm/acpm_ipc.c":[["void __iomem *acpm_srambase;","void __iomem *acpm_srambase;\nsize_t acpm_sram_size;"],["\tacpm_srambase = acpm_ipc->sram_base;","\tacpm_srambase = acpm_ipc->sram_base;\n\tacpm_sram_size = resource_size(res);"]]}''')
+          for filename, pairs in changes.items():
+              p = Path(filename)
+              s = p.read_text()
+              for old, new in pairs:
+                  assert s.count(old) == 1, (filename, old)
+                  s = s.replace(old, new, 1)
+              p.write_text(s)
+          PY
+          git diff --check
+          git diff -- drivers/soc/samsung/acpm > ../report/v6-acpm.diff
+          test -s ../report/v6-acpm.diff
+      - name: Enable and verify built-in filesystem support
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          export PATH="$CLANG_DIR/bin:$PATH"
+          cfg=arch/arm64/configs/exynos850-a21snsxx_defconfig
+          cp "$cfg" ../report/original-defconfig.txt
+          required=(EXT4_FS EROFS_FS EROFS_FS_XATTR EROFS_FS_POSIX_ACL EROFS_FS_SECURITY EROFS_FS_ZIP F2FS_FS IKCONFIG IKCONFIG_PROC PSTORE PSTORE_RAM PSTORE_CONSOLE PSTORE_PMSG)
+          for key in "${required[@]}"; do
+            scripts/config --file "$cfg" --enable "$key"
+          done
+          git diff -- "$cfg" > ../report/v6-config.diff
+          make ARCH=arm64 LLVM=1 exynos850-a21snsxx_defconfig
+          cp .config ../report/resolved-config.txt
+          for key in "${required[@]}"; do
+            grep -x "CONFIG_${key}=y" .config || { echo "Missing CONFIG_${key}=y"; exit 1; }
+          done | tee ../report/config-check.txt
+      - name: Build using upstream script
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          bash build_kernel.sh 2>&1 | tee ../report/build.log
+      - name: Collect raw kernel and diagnostics
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p report raw
+          if [ -f kernel/.config ]; then cp kernel/.config report/final-config.txt; fi
+          for f in Image Image.gz dts/exynos/exynos3830.dtb; do
+            if [ -f "kernel/arch/arm64/boot/$f" ]; then cp "kernel/arch/arm64/boot/$f" raw/; fi
+          done
+          for f in dtb.img dtbo.img a21s-modules.tar.gz; do
+            if [ -f "kernel/out/a21s/$f" ]; then cp "kernel/out/a21s/$f" raw/; fi
+          done
+          if [ -f kernel/out/a21s/boot.img ]; then
+            bytes=$(stat -c %s kernel/out/a21s/boot.img)
+            printf 'boot.img bytes=%s\nlimit bytes=37748736\n' "$bytes" | tee report/boot-size.txt
+            sha256sum kernel/out/a21s/boot.img > report/upstream-packed-boot-sha256.txt
+            test "$bytes" -le 37748736
+          fi
+          if [ -f raw/Image ]; then
+            python3 -c 'import struct; h=open("raw/Image","rb").read(64); print("ARM64 magic:",h[56:60].hex()); print("text_offset:",hex(struct.unpack_from("<Q",h,8)[0])); print("image_size:",struct.unpack_from("<Q",h,16)[0]); assert h[56:60]==b"ARM\x64"' | tee report/image-header.txt
+          fi
+          if compgen -G 'raw/*' > /dev/null; then sha256sum raw/* > report/raw-sha256.txt; fi
+      - name: Upload build report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: A21s-Hyuga-V6-build-report
+          path: report/
+      - name: Upload raw kernel - NOT FLASHABLE
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: A21s-Hyuga-V6-raw-kernel-NOT-FLASHABLE
+          path: raw/
+          if-no-files-found: error
