@@ -1,0 +1,246 @@
+name: A21s Hyuga V13 - legacy I2C and IOMMU compatibility
+on:
+  push:
+    branches: [master]
+    paths: ['.github/workflows/a21s-hyuga-v13.yml']
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Hyuga branch or commit
+        default: 3fc04e7141d5a12f25c572a2f84f8fd89bac9e99
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      KBUILD_BUILD_USER: Rakesh
+      KBUILD_BUILD_HOST: github-actions
+    steps:
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev libncurses-dev dwarves device-tree-compiler kmod zip unzip cpio rsync zstd git curl python3 lz4
+      - name: Clone Hyuga and upstream clang
+        env:
+          SOURCE_REF: ${{ inputs.source_ref || '3fc04e7141d5a12f25c572a2f84f8fd89bac9e99' }}
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          git clone --depth=1 --branch bringup/a21s-non-gki https://github.com/rakesha2249-gif/android_kernel_samsung_a21s-6.1.git kernel
+          git -C kernel fetch --depth=1 origin "$SOURCE_REF"
+          git -C kernel checkout --detach FETCH_HEAD
+          git -C kernel rev-parse HEAD | tee report/source-commit.txt
+          git clone --depth=1 https://github.com/SaneHyuke/toolchains.git toolchains
+          git -C toolchains rev-parse HEAD > report/toolchain-repo-commit.txt
+          bash toolchains/fetch-clang.sh clang-r614150
+          tool="$PWD/toolchains/clang/host/linux-x86/clang-r614150"
+          test -x "$tool/bin/clang"
+          echo "CLANG_DIR=$tool" >> "$GITHUB_ENV"
+          "$tool/bin/clang" --version | tee report/clang-version.txt
+      - name: Fix ACPM MMIO firmware-name alignment
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          changes = json.loads(r'''{"drivers/soc/samsung/acpm/acpm.c":[["static int plugins_init(void)\n","/* ACPM SRAM is Device memory: use aligned MMIO reads before\n * handing firmware names to normal-memory string functions.\n */\nextern size_t acpm_sram_size;\n\nstatic int acpm_copy_fw_name(unsigned int off, char *dst, size_t cap)\n{\n\tsize_t i;\n\tu32 word;\n\n\tif (!acpm_srambase || !off || !cap || off >= acpm_sram_size)\n\t\treturn -EINVAL;\n\tfor (i = 0; i < cap - 1 && i < acpm_sram_size - off; i++) {\n\t\tsize_t pos = (size_t)off + i;\n\t\tsize_t aligned = pos & ~(size_t)3;\n\n\t\tif (acpm_sram_size - aligned < sizeof(word))\n\t\t\tbreak;\n\t\tword = readl_relaxed(acpm_srambase + aligned);\n\t\tdst[i] = (char)(word >> ((pos & 3) * 8));\n\t\tif (!dst[i])\n\t\t\treturn 0;\n\t}\n\tdst[i] = '\\0';\n\treturn -ENAMETOOLONG;\n}\n\nstatic int plugins_init(void)\n"],["\t\tif ((plugins[i].is_attached","\t\tfw_name = NULL;\n\t\tfw_base_addr = NULL;\n\t\tif ((plugins[i].is_attached"],["\t\t\t\tfw_name = (const char *)(acpm_srambase + plugins[i].fw_name);\n\t\t\t\tif (!plugins[i].fw_name) {","\t\t\t\tif (acpm_copy_fw_name(plugins[i].fw_name, name, sizeof(name))) {"],["\t\t\t\tfw_base_addr = acpm_srambase + (plugins[i].base_addr & ~0x1);\n\t\t\t\tif (!plugins[i].base_addr)","\t\t\t\tfw_name = name;\n\t\t\t\tfw_base_addr = acpm_srambase + (plugins[i].base_addr & ~0x1);\n\t\t\t\tif (!plugins[i].base_addr)"],["\t\t\t\tstrncpy(name, fw_name, 50);\n\t\t\t\tname[49]= 0;","\t\t\t\tif (fw_name != name && strscpy(name, fw_name, sizeof(name)) < 0)\n\t\t\t\t\treturn -ENAMETOOLONG;\n\t\t\t\tfw_name = name;"],["if (fw_name && strstr(fw_name, \"dvfs\"))","if (fw_base_addr && fw_name && strstr(fw_name, \"dvfs\"))"],["\t\t\tfw_name = (const char *)(acpm_srambase + plugins[i].fw_name);\n\n\t\t\tif (plugins[i].fw_name && fw_name &&","\t\t\tif (plugins[i].fw_name) {\n\t\t\t\tret = acpm_copy_fw_name(plugins[i].fw_name, name, sizeof(name));\n\t\t\t\tif (ret) {\n\t\t\t\t\tdev_err(exynos_acpm->dev, \"invalid ACPM firmware name for plugin %d: %d\\n\", i, ret);\n\t\t\t\t\treturn ret;\n\t\t\t\t}\n\t\t\t\tfw_name = name;\n\t\t\t}\n\n\t\t\tif (fw_name &&"]],"drivers/soc/samsung/acpm/acpm_ipc.c":[["void __iomem *acpm_srambase;","void __iomem *acpm_srambase;\nsize_t acpm_sram_size;"],["\tacpm_srambase = acpm_ipc->sram_base;","\tacpm_srambase = acpm_ipc->sram_base;\n\tacpm_sram_size = resource_size(res);"]]}''')
+          for filename, pairs in changes.items():
+              p = Path(filename)
+              s = p.read_text()
+              for old, new in pairs:
+                  assert s.count(old) == 1, (filename, old)
+                  s = s.replace(old, new, 1)
+              p.write_text(s)
+          PY
+          git diff --check
+          git diff -- drivers/soc/samsung/acpm > ../report/v6-acpm.diff
+          test -s ../report/v6-acpm.diff
+      - name: Fix FVMAP host clock-list NULL write
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          p = Path("drivers/soc/samsung/cal-if/fvmap.c")
+          old, new = json.loads(r'''["\t\tfor (j = 0; j < fvmap_header[i].num_of_members; j++) {","\t\t/* Exynos3830 ACPM virtual clocks use firmware-managed lists.\n\t\t * Some descriptors have list == NULL and num_list == 0.\n\t\t * Do not write member IDs into absent/undersized host lists.\n\t\t * Continue copying the firmware rate/voltage table below.\n\t\t */\n\t\tif (fvmap_header[i].num_of_members &&\n\t\t    (!vclk->list || vclk->num_list < fvmap_header[i].num_of_members))\n\t\t\tpr_warn(\"FVMAP: %s firmware members=%u host slots=%u; limiting host clock mapping\\n\",\n\t\t\t\tvclk->name, fvmap_header[i].num_of_members,\n\t\t\t\tvclk->num_list);\n\n\t\tfor (j = 0; vclk->list && j < vclk->num_list &&\n\t\t     j < fvmap_header[i].num_of_members; j++) {"]''')
+          s = p.read_text()
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, new, 1))
+          PY
+          git diff --check
+          git diff -- drivers/soc/samsung/cal-if/fvmap.c > ../report/v7-fvmap.diff
+          test -s ../report/v7-fvmap.diff
+      - name: Restore A21s ACPM MFD bus for S2MPU12
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          p = Path("drivers/i2c/busses/acpm-mfd-bus.c")
+          assert not p.exists()
+          p.write_text(json.loads(r'''"/*\n * Driver for Samsung ACPM MFD BUS\n *\n * Copyright (C) 2019 Samsung Electronics Ltd.\n * \tHyeonseong Gil <hs.gil@samsung.com>\n *\n * This program is free software; you can redistribute it and/or modify\n * it under the terms of the GNU General Public License as published by\n * the Free Software Foundation; either version 2 of the License, or\n * (at your option) any later version.\n *\n * This program is distributed in the hope that it will be useful,\n * but WITHOUT ANY WARRANTY; without even the implied warranty of\n * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the\n * GNU General Public License for more details.\n\n * You should have received a copy of the GNU General Public License\n * along with this program; if not, write to the Free Software\n * Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA.\n */\n\n#include <linux/kernel.h>\n#include <linux/module.h>\n\n#include <linux/i2c.h>\n#include <linux/init.h>\n#include <linux/time.h>\n#include <linux/interrupt.h>\n#include <linux/delay.h>\n#include <linux/errno.h>\n#include <linux/err.h>\n#include <linux/platform_device.h>\n#include <linux/slab.h>\n#include <linux/io.h>\n#include <linux/of.h>\n#include <linux/of_address.h>\n#include <linux/of_irq.h>\n\nstruct exynos_acpm_mfd_bus {\n\tstruct i2c_adapter\tadap;\n\n\tstruct device\t\t*dev;\n};\n\nstatic int exynos_acpm_mfd_bus_xfer(struct i2c_adapter *adap,\n\t\t\t  struct i2c_msg *msgs, int num)\n{\n\t/* PMIC register I/O uses the ACPM IPC helpers, not generic I2C. */\n\treturn -EOPNOTSUPP;\n}\n\nstatic u32 exynos_acpm_mfd_bus_func(struct i2c_adapter *adap)\n{\n        return 0;\n}\n\nstatic const struct i2c_algorithm exynos_acpm_mfd_bus_algorithm = {\n        .master_xfer            = exynos_acpm_mfd_bus_xfer,\n        .functionality          = exynos_acpm_mfd_bus_func,\n};\n\nstatic int exynos_acpm_mfd_bus_probe(struct platform_device *pdev)\n{\n\tstruct device_node *np = pdev->dev.of_node;\n\tstruct exynos_acpm_mfd_bus *acpm_mfd_bus;\n\tint ret;\n\n\tdev_info(&pdev->dev, \"acpm mfd bus driver probe started\\n\");\n\n\tif (!np) {\n\t\tdev_err(&pdev->dev, \"no device node\\n\");\n\t\treturn -ENOENT;\n\t}\n\n\tacpm_mfd_bus = devm_kzalloc(&pdev->dev, sizeof(struct exynos_acpm_mfd_bus), GFP_KERNEL);\n\tif (!acpm_mfd_bus) {\n\t\tdev_err(&pdev->dev, \"no memory for driver data\\n\");\n\t\treturn -ENOMEM;\n\t}\n\n\tstrscpy(acpm_mfd_bus->adap.name, \"exynos-acpm-mfd-bus\", sizeof(acpm_mfd_bus->adap.name));\n\tacpm_mfd_bus->adap.owner   = THIS_MODULE;\n\tacpm_mfd_bus->adap.algo    = &exynos_acpm_mfd_bus_algorithm;\n\tacpm_mfd_bus->adap.retries = 2;\n\tacpm_mfd_bus->adap.class   = 0;\n\n\tacpm_mfd_bus->dev = &pdev->dev;\n\n\tacpm_mfd_bus->adap.dev.of_node = np;\n\tacpm_mfd_bus->adap.algo_data = acpm_mfd_bus;\n\tacpm_mfd_bus->adap.dev.parent = &pdev->dev;\n\n\tplatform_set_drvdata(pdev, acpm_mfd_bus);\n\n\tret = i2c_add_adapter(&acpm_mfd_bus->adap);\n\tif (ret < 0) {\n\t\tdev_err(&pdev->dev, \"failed to add bus to i2c core\\n\");\n\t\tgoto err_probe;\n\t}\n\n\tdev_info(&pdev->dev, \"acpm mfd bus driver probe was succeeded\\n\");\n\n\treturn 0;\n\n err_probe:\n\tdev_err(&pdev->dev, \"acpm mfd bus driver probe failed\\n\");\n\treturn ret;\n}\n\nstatic int exynos_acpm_mfd_bus_remove(struct platform_device *pdev)\n{\n\tstruct exynos_acpm_mfd_bus *bus = platform_get_drvdata(pdev);\n\n\ti2c_del_adapter(&bus->adap);\n\treturn 0;\n}\n\nstatic const struct of_device_id exynos_acpm_mfd_bus_match[] = {\n\t{ .compatible = \"samsung,exynos-acpm-mfd-bus\" },\n\t{}\n};\nMODULE_DEVICE_TABLE(of, exynos_acpm_mfd_bus_match);\n\nstatic struct platform_driver exynos_acpm_mfd_bus_driver = {\n\t.probe\t\t= exynos_acpm_mfd_bus_probe,\n\t.remove\t\t= exynos_acpm_mfd_bus_remove,\n\t.driver\t\t= {\n\t\t.name\t= \"exynos-acpm-mfd-bus\",\n\t\t.owner\t= THIS_MODULE,\n\t\t.of_match_table = exynos_acpm_mfd_bus_match,\n\t},\n};\n\nstatic int __init exynos_acpm_mfd_bus_init(void)\n{\n\treturn platform_driver_register(&exynos_acpm_mfd_bus_driver);\n}\nsubsys_initcall(exynos_acpm_mfd_bus_init);\n\nstatic void __exit exynos_acpm_mfd_bus_exit(void)\n{\n\tplatform_driver_unregister(&exynos_acpm_mfd_bus_driver);\n}\nmodule_exit(exynos_acpm_mfd_bus_exit);\n\nMODULE_DESCRIPTION(\"Exynos ACPM MFD bus driver\");\nMODULE_AUTHOR(\"Hyeonseong Gil, <hs.gil@samsung.com>\");\nMODULE_LICENSE(\"GPL v2\");\n"'''))
+          m = p.parent / "Makefile"
+          s = m.read_text()
+          assert "acpm-mfd-bus.o" not in s
+          m.write_text(s + "\n# A21s ACPM-backed PMIC enumeration\nobj-$(CONFIG_EXYNOS_ACPM_MFD) += acpm-mfd-bus.o\n")
+          PY
+          git add -N drivers/i2c/busses/acpm-mfd-bus.c
+          git diff --check
+          git diff -- drivers/i2c/busses > ../report/v8-acpm-mfd-bus.diff
+          test -s ../report/v8-acpm-mfd-bus.diff
+      - name: Permit S2MPU12 ACPM TOP bank zero only
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          p = Path("drivers/i2c/i2c-core-base.c")
+          old, new = json.loads(r'''["\tstatus = i2c_check_addr_validity(client->addr, client->flags);\n\tif (status) {","\tstatus = i2c_check_addr_validity(client->addr, client->flags);\n\t/*\n\t * S2MPU12 TOP bank 0 is an ACPM IPC selector, not a physical\n\t * I2C general-call address. Restrict this exception to its\n\t * firmware-described child on the ACPM virtual MFD adapter.\n\t */\n\tif (status == -EINVAL && client->addr == 0 &&\n\t    !(client->flags & (I2C_CLIENT_TEN | I2C_CLIENT_SLAVE)) &&\n\t    IS_ENABLED(CONFIG_EXYNOS_ACPM_MFD) &&\n\t    info->of_node && adap->dev.of_node &&\n\t    info->of_node->parent == adap->dev.of_node &&\n\t    of_device_is_compatible(adap->dev.of_node,\n\t\t\t\t    \"samsung,exynos-acpm-mfd-bus\") &&\n\t    of_device_is_compatible(info->of_node, \"samsung,s2mpu12mfd\")) {\n\t\tdev_info(&adap->dev, \"ACPM S2MPU12: allow firmware TOP bank 0x00\\n\");\n\t\tstatus = 0;\n\t}\n\tif (status) {"]''')
+          s = p.read_text()
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, new, 1))
+          PY
+          git diff --check
+          git diff -- drivers/i2c/i2c-core-base.c > ../report/v9-acpm-top-bank.diff
+          test -s ../report/v9-acpm-top-bank.diff
+      - name: V10 diagnostic leave legacy CP modem unbound
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          p = Path("drivers/soc/samsung/cpif/modem_main.c")
+          old, new = json.loads(r'''["\tenum mif_sim_mode sim_mode;\n\tint err;\n\n#if IS_ENABLED(CONFIG_CPIF_MEMORY_LOGGER)","\tenum mif_sim_mode sim_mode;\n\tint err;\n\n\t/* A21s V10 diagnostic only: leave CP unbound until the legacy\n\t * mailbox and IPC layout are ported and verified. Do not touch\n\t * modem registers, shared-memory layout, or firmware.\n\t */\n\tif (of_machine_is_compatible(\"samsung,exynos850\") ||\n\t    (dev->of_node && of_device_is_compatible(dev->of_node, \"samsung,exynos-cp\"))) {\n\t\tdev_warn(dev, \"A21s V10 boot diagnostic: CP probe temporarily disabled\\n\");\n\t\treturn -ENODEV;\n\t}\n\n#if IS_ENABLED(CONFIG_CPIF_MEMORY_LOGGER)"]''')
+          s = p.read_text()
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, new, 1))
+          PY
+          git diff --check
+          git diff -- drivers/soc/samsung/cpif/modem_main.c > ../report/v10-cp-boot-diagnostic.diff
+          test -s ../report/v10-cp-boot-diagnostic.diff
+      - name: Fix PDIC and Type-C SEC_CLASS device creation
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          changes = json.loads(r'''{"drivers/usb/typec/common/pdic_core.c":[["#if IS_ENABLED(CONFIG_DRV_SAMSUNG)\n#include <linux/sec_class.h>","#if IS_ENABLED(CONFIG_DRV_SAMSUNG) || IS_ENABLED(CONFIG_SEC_CLASS)\n#include <linux/sec_class.h>"],["#if IS_ENABLED(CONFIG_DRV_SAMSUNG)\n\tpdic_device = sec_device_create(NULL, \"ccic\");","#if IS_ENABLED(CONFIG_DRV_SAMSUNG) || IS_ENABLED(CONFIG_SEC_CLASS)\n\tpdic_device = sec_device_create(NULL, \"ccic\");"],["\tif (IS_ERR(pdic_device)) {\n\t\tpr_err(\"%s Failed to create device(switch)!\\n\", __func__);\n\t\tret = -ENODEV;","\tif (IS_ERR_OR_NULL(pdic_device)) {\n\t\tret = pdic_device ? PTR_ERR(pdic_device) : -ENODEV;\n\t\tpdic_device = NULL;\n\t\tpr_err(\"%s Failed to create device(switch): %d\\n\", __func__, ret);"],["\tif (IS_ERR(pdic_device)) {\n\t\tpr_err(\"%s PDIC ERROR:","\tif (IS_ERR_OR_NULL(pdic_device)) {\n\t\tpr_err(\"%s PDIC ERROR:"],["\tif (IS_ERR(pdic_device)) {\n\t\tpr_err(\"%s pdic_device is not present try again\\n\", __func__);\n\t\tret = -ENODEV;","\tif (IS_ERR_OR_NULL(pdic_device)) {\n\t\tpr_err(\"%s pdic_device is not present try again\\n\", __func__);\n\t\tret = -ENODEV;"],["\tif (IS_ERR(pdic_device)) {\n\t\tpr_err(\"%s pdic_device is not present try again\\n\", __func__);\n\t\treturn;","\tif (IS_ERR_OR_NULL(pdic_device)) {\n\t\tpr_err(\"%s pdic_device is not present try again\\n\", __func__);\n\t\treturn;"]],"drivers/usb/typec/manager/usb_typec_manager_notifier.c":[["\tif (!pdic_device)\n\t\tpr_err(\"%s: pdic_device is null.\\n\", __func__);\n\telse\n\t\tppdic_data = dev_get_drvdata(pdic_device);","\tif (IS_ERR_OR_NULL(pdic_device)) {\n\t\tpr_err(\"%s: PDIC device unavailable\\n\", __func__);\n\t\treturn pdic_device ? PTR_ERR(pdic_device) : -ENODEV;\n\t}\n\tppdic_data = dev_get_drvdata(pdic_device);"],["#if IS_ENABLED(CONFIG_DRV_SAMSUNG)\n\tmanager_device = sec_device_create(NULL, \"typec_manager\");","#if IS_ENABLED(CONFIG_DRV_SAMSUNG) || IS_ENABLED(CONFIG_SEC_CLASS)\n\tmanager_device = sec_device_create(NULL, \"typec_manager\");"],["\tif (IS_ERR(manager_device)) {\n\t\tpr_err(\"%s Failed to create device(switch)!\\n\", __func__);\n\t\tret = -ENODEV;","\tif (IS_ERR_OR_NULL(manager_device)) {\n\t\tret = manager_device ? PTR_ERR(manager_device) : -ENODEV;\n\t\tmanager_device = NULL;\n\t\tmanager_notifier_init_done = 0;\n\t\tpr_err(\"%s Failed to create manager device: %d\\n\", __func__, ret);"]]}''')
+          for filename, pairs in changes.items():
+              p = Path(filename)
+              s = p.read_text()
+              for old, new in pairs:
+                  assert s.count(old) == 1, (filename, old)
+                  s = s.replace(old, new, 1)
+              p.write_text(s)
+          PY
+          git diff --check
+          git diff -- drivers/usb/typec/common/pdic_core.c drivers/usb/typec/manager/usb_typec_manager_notifier.c > ../report/v11-pdic-sec-class.diff
+          test -s ../report/v11-pdic-sec-class.diff
+      - name: V12 combined display IRQ and legacy clock compatibility
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          changes = json.loads(r'''{"drivers/video/fbdev/exynos/dpu30/decon_dsi.c":[["int decon_register_irq(struct decon_device *decon)\n{\n\tstruct device *dev = decon->dev;\n\tstruct platform_device *pdev;\n\tstruct resource *res;","int decon_register_irq(struct decon_device *decon)\n{\n\tstruct device *dev = decon->dev;\n\tstruct platform_device *pdev;\n\tint irq;"],["\tres = platform_get_resource(pdev, IORESOURCE_IRQ, 0);\n\tret = devm_request_irq(dev, res->start, decon_irq_handler,","\tirq = platform_get_irq(pdev, 0);\n\tif (irq < 0)\n\t\treturn irq;\n\tret = devm_request_irq(dev, irq, decon_irq_handler,"],["\tres = platform_get_resource(pdev, IORESOURCE_IRQ, 1);\n\tret = devm_request_irq(dev, res->start, decon_irq_handler,","\tirq = platform_get_irq(pdev, 1);\n\tif (irq < 0)\n\t\treturn irq;\n\tret = devm_request_irq(dev, irq, decon_irq_handler,"],["\tres = platform_get_resource(pdev, IORESOURCE_IRQ, 2);\n\tret = devm_request_irq(dev, res->start, decon_irq_handler,","\tirq = platform_get_irq(pdev, 2);\n\tif (irq < 0)\n\t\treturn irq;\n\tret = devm_request_irq(dev, irq, decon_irq_handler,"]],"drivers/video/fbdev/exynos/dpu30/decon_wb.c":[["int decon_wb_register_irq(struct decon_device *decon)\n{\n\tstruct device *dev = decon->dev;\n\tstruct platform_device *pdev;\n\tstruct resource *res;","int decon_wb_register_irq(struct decon_device *decon)\n{\n\tstruct device *dev = decon->dev;\n\tstruct platform_device *pdev;\n\tint irq;"],["\tres = platform_get_resource(pdev, IORESOURCE_IRQ, 0);\n\tret = devm_request_irq(dev, res->start, decon_wb_irq_handler,","\tirq = platform_get_irq(pdev, 0);\n\tif (irq < 0)\n\t\treturn irq;\n\tret = devm_request_irq(dev, irq, decon_wb_irq_handler,"],["\tres = platform_get_resource(pdev, IORESOURCE_IRQ, 1);\n\tret = devm_request_irq(dev, res->start, decon_wb_irq_handler,","\tirq = platform_get_irq(pdev, 1);\n\tif (irq < 0)\n\t\treturn irq;\n\tret = devm_request_irq(dev, irq, decon_wb_irq_handler,"],["\tres = platform_get_resource(pdev, IORESOURCE_IRQ, 2);\n\tret = devm_request_irq(dev, res->start, decon_wb_irq_handler,","\tirq = platform_get_irq(pdev, 2);\n\tif (irq < 0)\n\t\treturn irq;\n\tret = devm_request_irq(dev, irq, decon_wb_irq_handler,"],["void decon_wb_free_irq(struct decon_device *decon)\n{\n\tstruct device *dev = decon->dev;\n\tstruct platform_device *pdev;\n\tstruct resource *res;\n\n\tpdev = container_of(dev, struct platform_device, dev);\n\n\t/* Unregister IRQ handler. */\n\t/* 0: Under Flow irq */\n\tres = platform_get_resource(pdev, IORESOURCE_IRQ, 0);\n\tdevm_free_irq(dev, res->start, decon);\n\n\t/* 1: FrameStart irq */\n\tres = platform_get_resource(pdev, IORESOURCE_IRQ, 1);\n\tdevm_free_irq(dev, res->start, decon);\n\n\t/* 2: FrameDone irq */\n\tres = platform_get_resource(pdev, IORESOURCE_IRQ, 2);\n\tdevm_free_irq(dev, res->start, decon);\n\n\t/* 3: Extra irq */\n\tres = platform_get_resource(pdev, IORESOURCE_IRQ, 3);\n\tdevm_free_irq(dev, res->start, decon);\n}\n","void decon_wb_free_irq(struct decon_device *decon)\n{\n\tstruct device *dev = decon->dev;\n\tstruct platform_device *pdev = to_platform_device(dev);\n\tint i, irq;\n\n\tfor (i = 0; i < 3; i++) {\n\t\tirq = platform_get_irq(pdev, i);\n\t\tif (irq > 0)\n\t\t\tdevm_free_irq(dev, irq, decon);\n\t}\n}\n"]],"drivers/video/fbdev/exynos/dpu30/dpp_drv.c":[["static int dpp_init_resources(struct dpp_device *dpp, struct platform_device *pdev)\n{\n\tstruct resource *res;\n\tint ret;","static int dpp_init_resources(struct dpp_device *dpp, struct platform_device *pdev)\n{\n\tstruct resource *res;\n\tint ret;\n\tint irq;"],["\tres = platform_get_resource(pdev, IORESOURCE_IRQ, 0);\n\tif (!res) {\n\t\tdpp_err(\"failed to get dpu dma irq resource\\n\");\n\t\treturn -ENOENT;\n\t}\n\tdpp_info(\"dma irq no = %lld\\n\", res->start);\n\n\tdpp->res.dma_irq = res->start;\n\tret = devm_request_irq(dpp->dev, res->start,","\tirq = platform_get_irq(pdev, 0);\n\tif (irq < 0)\n\t\treturn irq;\n\tdpp->res.dma_irq = irq;\n\tret = devm_request_irq(dpp->dev, irq,"],["\t\tres = platform_get_resource(pdev, IORESOURCE_IRQ, 1);\n\t\tif (!res) {\n\t\t\tdpp_err(\"failed to get dpp irq resource\\n\");\n\t\t\treturn -ENOENT;\n\t\t}\n\t\tdpp_info(\"dpp irq no = %lld\\n\", res->start);\n\n\t\tdpp->res.irq = res->start;\n\t\tret = devm_request_irq(dpp->dev, res->start,","\t\tirq = platform_get_irq(pdev, 1);\n\t\tif (irq < 0)\n\t\t\treturn irq;\n\t\tdpp->res.irq = irq;\n\t\tret = devm_request_irq(dpp->dev, irq,"]],"drivers/video/fbdev/exynos/dpu30/dsim_drv.c":[["static int dsim_init_resources(struct dsim_device *dsim, struct platform_device *pdev)\n{\n\tstruct resource *res;\n\tint ret;","static int dsim_init_resources(struct dsim_device *dsim, struct platform_device *pdev)\n{\n\tstruct resource *res;\n\tint ret;\n\tint irq;"],["\tres = platform_get_resource(pdev, IORESOURCE_IRQ, 0);\n\tif (!res) {\n\t\tdsim_err(\"failed to get irq resource\\n\");\n\t\treturn -ENOENT;\n\t}\n\n\tdsim->res.irq = res->start;\n\tret = devm_request_irq(dsim->dev, res->start,","\tirq = platform_get_irq(pdev, 0);\n\tif (irq < 0)\n\t\treturn irq;\n\tdsim->res.irq = irq;\n\tret = devm_request_irq(dsim->dev, irq,"]],"drivers/i2c/busses/i2c-exynos5.c":[["\ti2c->clk = devm_clk_get(&pdev->dev, \"hsi2c\");","\tif (of_property_match_string(pdev->dev.of_node, \"clock-names\", \"ipclk_hsi2c\") >= 0)\n\t\ti2c->clk = devm_clk_get(&pdev->dev, \"ipclk_hsi2c\");\n\telse\n\t\ti2c->clk = devm_clk_get(&pdev->dev, \"hsi2c\");"],["\ti2c->pclk = devm_clk_get_optional(&pdev->dev, \"hsi2c_pclk\");","\tif (of_property_match_string(pdev->dev.of_node, \"clock-names\", \"gate_hsi2c_clk\") >= 0)\n\t\ti2c->pclk = devm_clk_get(&pdev->dev, \"gate_hsi2c_clk\");\n\telse\n\t\ti2c->pclk = devm_clk_get_optional(&pdev->dev, \"hsi2c_pclk\");"],["\t\tdev_err(&pdev->dev, \"cannot get clock\\n\");\n\t\treturn -ENOENT;","\t\treturn dev_err_probe(&pdev->dev, PTR_ERR(i2c->clk), \"cannot get clock\\n\");"]],"drivers/pwm/pwm-samsung.c":[["\tchip->base_clk = devm_clk_get(&pdev->dev, \"timers\");","\tif (of_property_match_string(pdev->dev.of_node, \"clock-names\", \"pwm_sclk\") >= 0) {\n\t\tstruct clk *pclk = devm_clk_get_enabled(dev, \"pwm_pclk\");\n\n\t\tif (IS_ERR(pclk))\n\t\t\treturn dev_err_probe(dev, PTR_ERR(pclk), \"cannot enable PWM bus clock\\n\");\n\t\tchip->base_clk = devm_clk_get(dev, \"pwm_sclk\");\n\t} else {\n\t\tchip->base_clk = devm_clk_get(dev, \"timers\");\n\t}"]],"drivers/misc/samsung/scsc/platform_mif.c":[["\t/* Get the 4 IRQ resources */\n\tfor (i = 0; i < 4; i++) {\n\t\tstruct resource *irq_res;\n\t\tint             irqtag;\n\n\t\tirq_res = platform_get_resource(pdev, IORESOURCE_IRQ, i);\n\t\tif (!irq_res) {\n\t\t\tSCSC_TAG_ERR_DEV(PLAT_MIF, platform->dev, \"No IRQ resource at index %d\\n\", i);\n\t\t\terr = -ENOENT;\n\t\t\tgoto error_exit;\n\t\t}\n\n\t\tif (!strcmp(irq_res->name, \"MBOX\")) {\n\t\t\tSCSC_TAG_INFO_DEV(PLAT_MIF, platform->dev, \"MBOX irq %d flag 0x%x\\n\", (u32)irq_res->start, (u32)irq_res->flags);\n\t\t\tirqtag = PLATFORM_MIF_MBOX;\n\t\t} else if (!strcmp(irq_res->name, \"ALIVE\")) {\n\t\t\tSCSC_TAG_INFO_DEV(PLAT_MIF, platform->dev, \"ALIVE irq %d flag 0x%x\\n\", (u32)irq_res->start, (u32)irq_res->flags);\n\t\t\tirqtag = PLATFORM_MIF_ALIVE;\n\t\t} else if (!strcmp(irq_res->name, \"WDOG\")) {\n\t\t\tSCSC_TAG_INFO_DEV(PLAT_MIF, platform->dev, \"WDOG irq %d flag 0x%x\\n\", (u32)irq_res->start, (u32)irq_res->flags);\n\t\t\tirqtag = PLATFORM_MIF_WDOG;\n\t\t} else if (!strcmp(irq_res->name, \"CFG_REQ\")) {\n\t\t\tSCSC_TAG_INFO_DEV(PLAT_MIF, platform->dev, \"CFG_REQ irq %d flag 0x%x\\n\", (u32)irq_res->start, (u32)irq_res->flags);\n\t\t\tirqtag = PLATFORM_MIF_CFG_REQ;\n\t\t} else {\n\t\t\tSCSC_TAG_ERR_DEV(PLAT_MIF, &pdev->dev, \"Invalid irq res name: %s\\n\",\n\t\t\t\tirq_res->name);\n\t\t\terr = -EINVAL;\n\t\t\tgoto error_exit;\n\t\t}\n\t\tplatform->wlbt_irq[irqtag].irq_num = irq_res->start;\n\t\tplatform->wlbt_irq[irqtag].flags = (irq_res->flags & IRQF_TRIGGER_MASK);\n\t\tatomic_set(&platform->wlbt_irq[irqtag].irq_disabled_cnt, 0);\n\t}\n","\t/* Resolve DT IRQs by name; platform resource IRQ tables are legacy. */\n\t{\n\t\tstatic const char * const irq_names[] = { \"MBOX\", \"ALIVE\", \"CFG_REQ\", \"WDOG\" };\n\t\tstatic const int irq_tags[] = { PLATFORM_MIF_MBOX, PLATFORM_MIF_ALIVE,\n\t\t\tPLATFORM_MIF_CFG_REQ, PLATFORM_MIF_WDOG };\n\n\t\tfor (i = 0; i < ARRAY_SIZE(irq_names); i++) {\n\t\t\tint irq = platform_get_irq_byname(pdev, irq_names[i]);\n\t\t\tint irqtag = irq_tags[i];\n\n\t\t\tif (irq < 0) {\n\t\t\t\terr = irq;\n\t\t\t\tgoto error_exit;\n\t\t\t}\n\t\t\tplatform->wlbt_irq[irqtag].irq_num = irq;\n\t\t\tplatform->wlbt_irq[irqtag].flags = irq_get_trigger_type(irq) & IRQF_TRIGGER_MASK;\n\t\t\tatomic_set(&platform->wlbt_irq[irqtag].irq_disabled_cnt, 0);\n\t\t}\n\t}\n"],["#include <linux/interrupt.h>","#include <linux/interrupt.h>\n#include <linux/irq.h>"]]}''')
+          for filename, pairs in changes.items():
+              p = Path(filename)
+              s = p.read_text()
+              for old, new in pairs:
+                  assert s.count(old) == 1, (filename, old)
+                  s = s.replace(old, new, 1)
+              p.write_text(s)
+          PY
+          git diff --check
+          git diff -- drivers/video/fbdev/exynos/dpu30 drivers/i2c/busses/i2c-exynos5.c drivers/pwm/pwm-samsung.c drivers/misc/samsung/scsc/platform_mif.c > ../report/v12-combined.diff
+          test -s ../report/v12-combined.diff
+      - name: V13 legacy I2C clocks and IOMMU core compatibility
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          changes = json.loads(r'''{"drivers/i2c/busses/i2c-s3c2410.c":[["\tstruct clk\t\t*clk;","\tstruct clk\t\t*clk;\n\tstruct clk\t\t*rate_clk;"],["unsigned long clkin = clk_get_rate(i2c->clk);","unsigned long clkin = clk_get_rate(i2c->rate_clk);"],["delta_f = clk_get_rate(i2c->clk) - i2c->clkrate;","delta_f = clk_get_rate(i2c->rate_clk) - i2c->clkrate;"],["\ti2c->clk = devm_clk_get(&pdev->dev, \"i2c\");\n\tif (IS_ERR(i2c->clk)) {\n\t\tdev_err(&pdev->dev, \"cannot get clock\\n\");\n\t\treturn -ENOENT;\n\t}","\tif (of_property_match_string(pdev->dev.of_node, \"clock-names\",\n\t\t\t\t     \"rate_i2c\") >= 0) {\n\t\ti2c->rate_clk = devm_clk_get(&pdev->dev, \"rate_i2c\");\n\t\tif (IS_ERR(i2c->rate_clk))\n\t\t\treturn dev_err_probe(&pdev->dev, PTR_ERR(i2c->rate_clk),\n\t\t\t\t\t     \"cannot get I2C rate clock\\n\");\n\t\ti2c->clk = devm_clk_get(&pdev->dev, \"gate_i2c\");\n\t} else {\n\t\ti2c->clk = devm_clk_get(&pdev->dev, \"i2c\");\n\t\ti2c->rate_clk = i2c->clk;\n\t}\n\tif (IS_ERR(i2c->clk))\n\t\treturn dev_err_probe(&pdev->dev, PTR_ERR(i2c->clk),\n\t\t\t\t     \"cannot get I2C gate clock\\n\");"]],"drivers/iommu/exynos-iommu.c":[["static struct iommu_ops exynos_iommu_ops = {","/* The 6.1 IOMMU core may probe every device on a registered bus.\n * Return a real, initialized SysMMU only for a known Exynos client.\n * Do not pretend that unrelated devices have an IOMMU.\n */\nstatic struct iommu_device *exynos_iommu_probe_device(struct device *dev)\n{\n\tstruct exynos_iommu_owner *owner = dev_iommu_priv_get(dev);\n\tstruct sysmmu_list_data *list;\n\tstruct sysmmu_drvdata *data;\n\n\tif (!owner || list_empty(&owner->sysmmu_list))\n\t\treturn ERR_PTR(-ENODEV);\n\n\tlist = list_first_entry(&owner->sysmmu_list,\n\t\t\t\tstruct sysmmu_list_data, node);\n\tdata = dev_get_drvdata(list->sysmmu);\n\tif (!data || !data->iommu.ops)\n\t\treturn ERR_PTR(-ENODEV);\n\n\treturn &data->iommu;\n}\n\nstatic struct iommu_ops exynos_iommu_ops = {\n\t.probe_device = exynos_iommu_probe_device,"],["\tret = iommu_device_register(&data->iommu, &exynos_iommu_ops, dev);\n\tif (ret) {\n\t\tdev_err(dev, \"Failed to register device\\n\");","\tret = iommu_device_register(&data->iommu, &exynos_iommu_ops, dev);\n\tif (ret) {\n\t\tdev_err(dev, \"Failed to register IOMMU device: %d\\n\", ret);"]],"drivers/iommu/exynos-iovmm.c":[["\tvmm->domain = iommu_domain_alloc(&platform_bus_type);\n\tif (!vmm->domain) {\n\t\tret = -ENOMEM;\n\t\tgoto err_setup_domain;\n\t}","\tif (!platform_bus_type.iommu_ops) {\n\t\tpr_err(\"%s IOVMM: platform IOMMU provider not registered\\n\", name);\n\t\tret = -ENODEV;\n\t\tgoto err_setup_domain;\n\t}\n\n\tvmm->domain = iommu_domain_alloc(&platform_bus_type);\n\tif (!vmm->domain) {\n\t\tpr_err(\"%s IOVMM: unmanaged domain allocation failed\\n\", name);\n\t\tret = -ENOMEM;\n\t\tgoto err_setup_domain;\n\t}"],["err_setup_domain:\n\tkfree(vmm);","err_setup_domain:\n\tkfree(vmm->vm_map);\n\tkfree(vmm);"]]}''')
+          for filename, pairs in changes.items():
+              p = Path(filename)
+              s = p.read_text()
+              for old, new in pairs:
+                  assert s.count(old) == 1, (filename, old)
+                  s = s.replace(old, new, 1)
+              p.write_text(s)
+          PY
+          git diff --check
+          git diff -- drivers/i2c/busses/i2c-s3c2410.c drivers/iommu/exynos-iommu.c drivers/iommu/exynos-iovmm.c > ../report/v13-i2c-iommu.diff
+          test -s ../report/v13-i2c-iommu.diff
+      - name: Enable and verify built-in filesystem support
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          export PATH="$CLANG_DIR/bin:$PATH"
+          cfg=arch/arm64/configs/exynos850-a21snsxx_defconfig
+          cp "$cfg" ../report/original-defconfig.txt
+          required=(EXT4_FS EROFS_FS EROFS_FS_XATTR EROFS_FS_POSIX_ACL EROFS_FS_SECURITY EROFS_FS_ZIP F2FS_FS IKCONFIG IKCONFIG_PROC PSTORE PSTORE_RAM PSTORE_CONSOLE PSTORE_PMSG EXYNOS_ACPM EXYNOS_ACPM_MFD MFD_S2MPU12 REGULATOR_S2MPU12 SEC_CLASS PDIC_NOTIFIER USB_TYPEC_MANAGER_NOTIFIER)
+          for key in "${required[@]}"; do
+            scripts/config --file "$cfg" --enable "$key"
+          done
+          git diff -- "$cfg" > ../report/v13-config.diff
+          make ARCH=arm64 LLVM=1 exynos850-a21snsxx_defconfig
+          cp .config ../report/resolved-config.txt
+          for key in "${required[@]}"; do
+            grep -x "CONFIG_${key}=y" .config || { echo "Missing CONFIG_${key}=y"; exit 1; }
+          done | tee ../report/config-check.txt
+      - name: Build using upstream script
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          bash build_kernel.sh 2>&1 | tee ../report/build.log
+          grep -E ' [tT] exynos_acpm_mfd_bus_probe$' System.map | tee ../report/v8-bus-symbol.txt
+      - name: Collect raw kernel and diagnostics
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p report raw
+          if [ -f kernel/.config ]; then cp kernel/.config report/final-config.txt; fi
+          for f in Image Image.gz dts/exynos/exynos3830.dtb; do
+            if [ -f "kernel/arch/arm64/boot/$f" ]; then cp "kernel/arch/arm64/boot/$f" raw/; fi
+          done
+          for f in dtb.img dtbo.img a21s-modules.tar.gz; do
+            if [ -f "kernel/out/a21s/$f" ]; then cp "kernel/out/a21s/$f" raw/; fi
+          done
+          if [ -f kernel/out/a21s/boot.img ]; then
+            bytes=$(stat -c %s kernel/out/a21s/boot.img)
+            printf 'boot.img bytes=%s\nlimit bytes=37748736\n' "$bytes" | tee report/boot-size.txt
+            sha256sum kernel/out/a21s/boot.img > report/upstream-packed-boot-sha256.txt
+            test "$bytes" -le 37748736
+          fi
+          if [ -f raw/Image ]; then
+            python3 -c 'import struct; h=open("raw/Image","rb").read(64); print("ARM64 magic:",h[56:60].hex()); print("text_offset:",hex(struct.unpack_from("<Q",h,8)[0])); print("image_size:",struct.unpack_from("<Q",h,16)[0]); assert h[56:60]==b"ARM\x64"' | tee report/image-header.txt
+          fi
+          if [ -f kernel/System.map ]; then cp kernel/System.map report/System.map; fi
+          if [ -f kernel/vmlinux ] && [ -n "${CLANG_DIR:-}" ]; then "$CLANG_DIR/bin/llvm-objdump" -d --disassemble-symbols=fvmap_init kernel/vmlinux > report/fvmap-init-disassembly.txt || true; fi
+          if compgen -G 'raw/*' > /dev/null; then sha256sum raw/* > report/raw-sha256.txt; fi
+      - name: Upload build report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: A21s-Hyuga-V13-build-report
+          path: report/
+      - name: Upload raw kernel - NOT FLASHABLE
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: A21s-Hyuga-V13-raw-kernel-NOT-FLASHABLE
+          path: raw/
+          if-no-files-found: error
