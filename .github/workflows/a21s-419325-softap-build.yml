@@ -15,10 +15,12 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
     timeout-minutes: 180
     steps:
       - name: Checkout exact patched source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: a21s-419325-softap-swlan0
           fetch-depth: 1
@@ -50,7 +52,7 @@ jobs:
             Image.gz dtbs
 
       - name: Upload build outputs and config
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: A21s-4.19.325-SoftAP-test
           if-no-files-found: error
