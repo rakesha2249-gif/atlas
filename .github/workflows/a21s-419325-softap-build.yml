@@ -22,7 +22,6 @@ jobs:
         with:
           ref: a21s-419325-softap-swlan0
           fetch-depth: 1
-          submodules: recursive
 
       - name: Install build dependencies
         run: |
@@ -34,6 +33,7 @@ jobs:
       - name: Configure A21s
         run: |
           set -euo pipefail
+          git clone --depth=1 https://github.com/rsuntk/KernelSU.git KernelSU
           test -f KernelSU/kernel/Kconfig
           mkdir -p drivers
           ln -sfn "$GITHUB_WORKSPACE/KernelSU/kernel" drivers/kernelsu
