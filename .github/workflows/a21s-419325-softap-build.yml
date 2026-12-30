@@ -1,0 +1,56 @@
+name: A21s 4.19.325 SoftAP test build
+
+on:
+  push:
+    branches: [a21s-419325-softap-swlan0]
+    paths:
+      - '.github/workflows/a21s-419325-softap-build.yml'
+      - 'arch/arm64/configs/exynos850-a21snsxx_defconfig'
+      - 'drivers/net/wireless/scsc/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout exact patched source
+        uses: actions/checkout@v4
+        with:
+          ref: a21s-419325-softap-swlan0
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential clang-14 lld-14 llvm-14 \
+            flex gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libelf-dev \
+            libssl-dev libncurses-dev dwarves device-tree-compiler python3
+
+      - name: Configure A21s
+        run: |
+          set -euo pipefail
+          make O=out ARCH=arm64 exynos850-a21snsxx_defconfig
+          grep -E '^(CONFIG_SCSC_WLAN=|CONFIG_SCSC_AP_INTERFACE_NAME=|CONFIG_SCSC_WLAN_MHS_STATIC_INTERFACE=|CONFIG_SCSC_WLAN_WIFI_SHARING=|# CONFIG_SCSC_WLAN_STA_ONLY is not set)' out/.config
+
+      - name: Build kernel and device trees
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" O=out ARCH=arm64 \
+            CC=clang-14 LD=ld.lld-14 LLVM=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            Image.gz dtbs
+
+      - name: Upload build outputs and config
+        uses: actions/upload-artifact@v4
+        with:
+          name: A21s-4.19.325-SoftAP-test
+          if-no-files-found: error
+          path: |
+            out/arch/arm64/boot/Image.gz
+            out/arch/arm64/boot/dts/exynos/*.dtb
+            out/.config
