@@ -28,7 +28,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y bc bison build-essential clang-14 lld-14 llvm-14 \
             flex gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libelf-dev \
-            libssl-dev libncurses-dev dwarves device-tree-compiler python3
+            libssl-dev libncurses-dev dwarves device-tree-compiler python3 ccache
 
       - name: Configure A21s
         run: |
